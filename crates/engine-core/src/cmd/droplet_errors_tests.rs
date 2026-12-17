@@ -378,7 +378,7 @@ fn an_error_log_naming_the_windows_shortcut_never_replaces_it() {
     let link = format!(r"{dir}\Fails.pcdroplet.lnk");
     // No `shim` key: the platform's default, a launcher; whether a CLI was found to write one is the next line's business.
     let dp = failing_droplet(&dir, json!({"errors": "log", "errorLog": link.clone(), "shim": null}));
-    let made = write_windows_shortcut(&dp, std::path::Path::new(r"C:\PhotoCraft\photocraft-cli.exe")).unwrap();
+    let made = write_windows_shortcut(&dp, std::path::Path::new(r"C:\Zutfen Photo\photocraft-cli.exe")).unwrap();
     assert!(crate::file_cmds::same_destination(&made, &link), "the shortcut {made} is the one the log names");
     let shortcut = std::fs::read(&link).unwrap();
     let r = crate::session().execute("file.automate.runDroplet", json!({"droplet": dp, "input": [a, b]})).unwrap();
