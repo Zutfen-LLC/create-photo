@@ -16,11 +16,12 @@ use serde_json::{Value, json};
 
 use crate::prefs::{Preferences, normalize_shortcut};
 
-/// The built-in set's name: the default bindings.
-pub const DEFAULTS_NAME: &str = "Zutfen Photo Defaults";
-
-/// The pre-rebrand built-in name: stored preferences may still name it as the active set.
-pub const LEGACY_DEFAULTS_NAME: &str = "PhotoCraft Defaults";
+/// The built-in set's name, as stored preferences spell it: the default bindings. This string is
+/// the set's stable identity, not a presentation label - saved sets and `activeSet` values are
+/// matched against it, and it is the one name a custom set cannot take. It never changes, so a
+/// custom set a user saved under any other name (including a branded-looking one) keeps reading
+/// as their own set.
+pub const DEFAULTS_NAME: &str = "PhotoCraft Defaults";
 /// Saved sets are small; the cap keeps a hostile settings file or call bounded.
 pub const MAX_SETS: usize = 64;
 /// Longest set name, in characters.
@@ -40,7 +41,7 @@ pub fn set_name(name: &str) -> Result<String, String> {
     if n.chars().any(char::is_control) {
         return Err("a set name can't contain control characters".into());
     }
-    if (n.eq_ignore_ascii_case(DEFAULTS_NAME) || n.eq_ignore_ascii_case(LEGACY_DEFAULTS_NAME)) {
+    if n.eq_ignore_ascii_case(DEFAULTS_NAME) {
         return Err(format!("`{DEFAULTS_NAME}` is the built-in set"));
     }
     Ok(n.to_string())
@@ -72,7 +73,7 @@ pub fn modified(p: &Preferences) -> bool {
 pub fn load(next: &mut Preferences, p: &Value) -> Result<bool, String> {
     let Some(v) = p.get("useSet") else { return Ok(false) };
     let name = v.as_str().ok_or("`useSet` is a set name")?.trim();
-    if name.is_empty() || (name.eq_ignore_ascii_case(DEFAULTS_NAME) || name.eq_ignore_ascii_case(LEGACY_DEFAULTS_NAME)) {
+    if name.is_empty() || name.eq_ignore_ascii_case(DEFAULTS_NAME) {
         ShortcutSet::default().load_into(next);
         next.shortcut_set = String::new();
     } else {
@@ -125,7 +126,7 @@ pub fn store(next: &mut Preferences, p: &Value) -> Result<bool, String> {
     }
     if let Some(v) = p.get("activeSet") {
         let name = v.as_str().ok_or("`activeSet` is a set name")?.trim();
-        if name.is_empty() || (name.eq_ignore_ascii_case(DEFAULTS_NAME) || name.eq_ignore_ascii_case(LEGACY_DEFAULTS_NAME)) {
+        if name.is_empty() || name.eq_ignore_ascii_case(DEFAULTS_NAME) {
             next.shortcut_set = String::new();
         } else if next.shortcut_sets.contains_key(name) {
             next.shortcut_set = name.to_string();
@@ -333,14 +334,14 @@ mod tests {
     #[test]
     fn bad_names_sets_and_params_are_errors() {
         let mut p = prefs();
-        for name in ["", "   ", "Zutfen Photo defaults", "a\u{7}b", &"x".repeat(65)] {
+        for name in ["", "   ", "PhotoCraft defaults", "a\u{7}b", &"x".repeat(65)] {
             assert!(store(&mut p, &json!({"saveSet": name})).is_err(), "{name:?}");
         }
         assert!(load(&mut p, &json!({"useSet": "Nope"})).is_err());
         assert!(load(&mut p, &json!({"useSet": 3})).is_err());
         assert!(store(&mut p, &json!({"deleteSet": "Nope"})).is_err());
         assert!(store(&mut p, &json!({"activeSet": "Nope"})).is_err());
-        assert!(store(&mut p, &json!({"activeSet": "PhotoCraft Defaults"})).is_ok(), "the pre-rebrand built-in name still resolves");
+        assert!(store(&mut p, &json!({"activeSet": "PhotoCraft Defaults"})).is_ok(), "the built-in set's name still resolves");
         assert!(store(&mut p, &json!({"sets": []})).is_err());
         assert!(store(&mut p, &json!({"sets": {"A": {"shortcuts": {"edit.copy": "Cmd+Shift+Ctrl"}}}})).is_err(), "no key");
         let nine: Vec<String> = (1..=9).map(|i| format!("F{i}")).collect();
@@ -356,6 +357,34 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_set_named_like_the_branded_defaults_stays_custom() {
+        // The pre-rebrand build reserved only its own built-in's name, so a settings file it
+        // wrote may hold a custom set named exactly like the branded presentation of the
+        // defaults. That set keeps its name, bindings and selection: it never reads as the
+        // built-in set.
+        let mut p = prefs();
+        let sets = json!({"Zutfen Photo Defaults": {"shortcuts": {"edit.copy": "F9"}}});
+        store(&mut p, &json!({"sets": sets, "activeSet": "Zutfen Photo Defaults"})).unwrap();
+        assert_eq!(p.shortcut_set, "Zutfen Photo Defaults", "the custom set stays in use");
+        assert_eq!(p.shortcut_sets["Zutfen Photo Defaults"].shortcuts.get("edit.copy").map(String::as_str), Some("F9"));
+        // Reopening loads the set's bindings, not the defaults'.
+        load(&mut p, &json!({"useSet": "Zutfen Photo Defaults"})).unwrap();
+        assert_eq!(p.shortcuts.get("edit.copy").map(String::as_str), Some("F9"), "the custom set's bindings, not the defaults'");
+        assert!(!modified(&p));
+        // Saving over it keeps the name; the built-in's identity name stays reserved.
+        p.shortcuts.insert("edit.cut".into(), "F8".into());
+        store(&mut p, &json!({"saveSet": "Zutfen Photo Defaults"})).unwrap();
+        assert_eq!(p.shortcut_set, "Zutfen Photo Defaults");
+        assert!(p.shortcut_sets["Zutfen Photo Defaults"].shortcuts.contains_key("edit.cut"));
+        assert!(store(&mut p, &json!({"saveSet": "PhotoCraft Defaults"})).is_err(), "the built-in's identity name stays reserved");
+        // The built-in selection still resolves to the defaults, and the set survives it.
+        store(&mut p, &json!({"activeSet": "PhotoCraft Defaults"})).unwrap();
+        assert_eq!(p.shortcut_set, "");
+        store(&mut p, &json!({"activeSet": "Zutfen Photo Defaults"})).unwrap();
+        assert_eq!(p.shortcut_set, "Zutfen Photo Defaults");
+    }
+
+    #[test]
     fn sets_replace_all_and_active_set_follows() {
         let mut p = prefs();
         store(&mut p, &json!({"sets": {"A": {"shortcuts": {"edit.copy": "F9"}}, "B": {}}, "activeSet": "A"})).unwrap();
@@ -363,7 +392,7 @@ mod tests {
         assert!(modified(&p), "activeSet names the set; it doesn't load it");
         load(&mut p, &json!({"useSet": "A"})).unwrap();
         assert!(!modified(&p));
-        store(&mut p, &json!({"activeSet": "Zutfen Photo Defaults"})).unwrap();
+        store(&mut p, &json!({"activeSet": "PhotoCraft Defaults"})).unwrap();
         assert_eq!(p.shortcut_set, "");
     }
 
