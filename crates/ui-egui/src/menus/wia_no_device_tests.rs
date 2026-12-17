@@ -12,7 +12,7 @@ use crate::menus::invoke;
 /// `enumerated: false`, so the alert says the search is not available instead of blaming a device
 /// it never queried. Only the Windows tests read it; off Windows the item opens nothing.
 #[cfg(target_os = "windows")]
-const MESSAGE: &str = "PhotoCraft cannot search for WIA devices yet.";
+const MESSAGE: &str = "Zutfen Photo cannot search for WIA devices yet.";
 
 /// An app without a document, or with a 60 x 40 white one.
 fn app_with(document: bool) -> (Box<PhotocraftApp>, egui::Context) {

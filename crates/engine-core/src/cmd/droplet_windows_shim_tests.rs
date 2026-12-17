@@ -176,7 +176,7 @@ fn the_unix_command_shim_is_unchanged() {
     let shim = r["shim"].as_str().unwrap();
     assert!(shim.ends_with("Rotate.command"), "{shim}");
     let text = std::fs::read_to_string(shim).unwrap();
-    assert!(text.starts_with("#!/bin/sh\n# PhotoCraft droplet: runs the action on the files given (or dropped).\n"), "{text}");
+    assert!(text.starts_with("#!/bin/sh\n# Zutfen Photo droplet: runs the action on the files given (or dropped).\n"), "{text}");
     assert!(text.contains("if [ -n \"${PHOTOCRAFT_CLI:-}\" ]; then"), "PHOTOCRAFT_CLI keeps priority: {text}");
     assert!(text.contains("elif [ -x /Applications/PhotoCraft.app/Contents/MacOS/photocraft-cli ]; then"), "the bundle lookup stays: {text}");
     let abs = std::fs::canonicalize(&droplet).unwrap().to_string_lossy().into_owned();

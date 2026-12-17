@@ -179,7 +179,9 @@ pub fn preview_release(app: &mut PhotocraftApp, version: &str, url: &str) {
     updater.offer(craft::update::Release {
         tag: format!("v{version}"),
         version: craft::update::parse_version(version),
-        name: format!("PhotoCraft {version}"),
+        // The only desktop releases this checks are the upstream project's: the page the release
+        // opens (an upstream PhotoCraft release) must say so, not present a branded one.
+        name: format!("PhotoCraft {version} (upstream release)"),
         html_url: url.into(),
         ..Default::default()
     });

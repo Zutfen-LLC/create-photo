@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-const MISSING: &str = "PhotoCraft Regression Missing Family";
+const MISSING: &str = "Zutfen Photo Regression Missing Family";
 
 #[test]
 fn both_missing_font_commands_use_the_replacements_regular_face() {
@@ -20,7 +20,7 @@ fn both_missing_font_commands_use_the_replacements_regular_face() {
                 "type.edit",
                 json!({"layer": layer, "runs": [{
                     "start": 0, "end": 2, "font": MISSING, "fontStyle": "Bold Italic", "color": "#aa5500",
-                    "postscriptName": "PhotoCraftRegressionMissingFamily-BoldItalic",
+                    "postscriptName": "Zutfen PhotoRegressionMissingFamily-BoldItalic",
                     "variations": {"wght": 750, "ital": 1, "slnt": -12, "wdth": 90}, "fauxBold": true, "fauxItalic": true
                 }]}),
             )

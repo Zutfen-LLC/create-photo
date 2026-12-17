@@ -58,5 +58,5 @@ fn precise_other_cursors_and_caps_lock_keep_the_crosshair() {
 #[test]
 fn the_toolbar_glyph_is_the_red_eye_icon() {
     assert_eq!(crate::icons::tool_icon(Tool::RedEye), IconId::new("red-eye"));
-    assert!(crate::icon_data::ICONS.iter().any(|(name, _)| *name == "red-eye"), "the glyph is in PhotoCraft's icon set");
+    assert!(crate::icon_data::ICONS.iter().any(|(name, _)| *name == "red-eye"), "the glyph is in Zutfen Photo's icon set");
 }

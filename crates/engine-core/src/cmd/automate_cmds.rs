@@ -38,7 +38,7 @@ fn extendscript_ext(path: &str) -> Option<&str> {
 
 fn reject_extendscript(cmd: &str, path: &str) -> Result<()> {
     match extendscript_ext(path) {
-        Some(_) => Err(bad(cmd, "PhotoCraft scripts are JSON or command lists (one command.id {json} per line), not Photoshop ExtendScript (.js/.jsx)")),
+        Some(_) => Err(bad(cmd, "Zutfen Photo scripts are JSON or command lists (one command.id {json} per line), not Photoshop ExtendScript (.js/.jsx)")),
         None => Ok(()),
     }
 }
@@ -528,7 +528,7 @@ const SHELL_LINK_HEADER: [u8; 20] = [0x4C, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0, 0, 0
 /// What `write_shim` puts on the second line of every launcher it writes, and what a run looks for
 /// before it protects a `.command` name. The writer and the reader name the same line so they cannot
 /// drift apart.
-const SHIM_MARKER: &str = "# PhotoCraft droplet: runs the action on the files given (or dropped).";
+const SHIM_MARKER: &str = "# Zutfen Photo droplet: runs the action on the files given (or dropped).";
 
 /// Is the file at this path a launcher? A launcher announces itself: `write_shim`'s marker line, or the
 /// `#!` first line that a launcher from an earlier build, or one a person wrote by hand, always
@@ -706,7 +706,7 @@ fn run_droplet(s: &mut Session, p: &Value) -> Result<Value> {
     let path = p.get("droplet").or_else(|| p.get("path")).and_then(Value::as_str).ok_or_else(|| bad(cmd, "missing \"droplet\""))?;
     let v: Value = serde_json::from_slice(&read_file(path)?).map_err(|e| bad(cmd, format!("{path}: {e}")))?;
     if v.get("photocraftDroplet").is_none() {
-        return Err(bad(cmd, format!("{path} is not a PhotoCraft droplet")));
+        return Err(bad(cmd, format!("{path} is not a Zutfen Photo droplet")));
     }
     let steps = v.get("action").and_then(|a| a.get("steps")).cloned().ok_or_else(|| bad(cmd, "droplet has no action"))?;
     let opts = v.get("options").cloned().unwrap_or(json!({}));

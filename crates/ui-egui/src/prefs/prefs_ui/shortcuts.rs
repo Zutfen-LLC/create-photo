@@ -432,7 +432,7 @@ fn pass(app: &mut PhotocraftApp, ui: &mut egui::Ui, press_ok: bool) {
 }
 
 /// The alert ticking Use Legacy Undo Shortcuts shows.
-pub(crate) const LEGACY_UNDO_NOTE: &str = "This change will take effect the next time you start PhotoCraft.";
+pub(crate) const LEGACY_UNDO_NOTE: &str = "This change will take effect the next time you start Zutfen Photo.";
 
 /// Use Legacy Undo Shortcuts (#14319), under the Set row. The keys of this run were chosen when it started, so the
 /// list and the set don't change.

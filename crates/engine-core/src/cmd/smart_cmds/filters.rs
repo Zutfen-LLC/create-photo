@@ -259,7 +259,7 @@ pub(super) fn set_filter_params(s: &mut Session, p: &Value) -> Result<Value> {
         let i = filter_index(CMD, p, sm)?;
         let f = &mut sm.smart_filters[i];
         if crate::commands::find(&f.command).is_none() {
-            return Err(bad(CMD, "this smart filter isn't implemented in PhotoCraft: it is kept as is (it can only be deleted)"));
+            return Err(bad(CMD, "this smart filter isn't implemented in Zutfen Photo: it is kept as is (it can only be deleted)"));
         }
         if let Some(params) = edited_params {
             f.params = params;
