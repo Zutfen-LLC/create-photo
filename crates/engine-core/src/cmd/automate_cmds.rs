@@ -632,9 +632,9 @@ fn windows_cli(var: &dyn Fn(&str) -> Option<std::ffi::OsString>, beside: Option<
     let path = set("PATH");
     let mut candidates: Vec<PathBuf> = set("PHOTOCRAFT_CLI").map(PathBuf::from).into_iter().collect();
     candidates.extend(beside.map(|dir| dir.join(EXE)));
-    candidates.extend(install("LOCALAPPDATA", r"Programs\ArtCraft\Zutfen Photo"));
-    candidates.extend(install("ProgramFiles", r"ArtCraft\Zutfen Photo"));
-    candidates.extend(install("ProgramFiles(x86)", r"ArtCraft\Zutfen Photo"));
+    candidates.extend(install("LOCALAPPDATA", r"Programs\ArtCraft\PhotoCraft"));
+    candidates.extend(install("ProgramFiles", r"ArtCraft\PhotoCraft"));
+    candidates.extend(install("ProgramFiles(x86)", r"ArtCraft\PhotoCraft"));
     candidates.extend(path.iter().flat_map(std::env::split_paths).map(|dir| dir.join(EXE)));
     candidates.into_iter().find(|candidate| candidate.is_file())
 }

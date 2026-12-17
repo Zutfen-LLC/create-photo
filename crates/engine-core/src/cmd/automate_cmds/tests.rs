@@ -781,3 +781,27 @@ fn droplets_forward_override_open_to_batch() {
         assert_eq!(image.dimensions(), size, "overrideOpen {override_open}: {run}");
     }
 }
+
+#[test]
+fn launchers_written_by_any_build_are_recognized() {
+    // The marker line carries the current presentation, but recognition never depends on it: a
+    // launcher written by an earlier build spells it with the pre-rebrand name, and a
+    // hand-written one only carries its #! line. The serialized droplet file (`photocraftDroplet`)
+    // is likewise unchanged; the run tests above cover it.
+    let dir = tmp("launcher-recognition");
+    let new = format!("{dir}/new.command");
+    std::fs::write(&new, format!("#!/bin/sh\n{SHIM_MARKER}\nif [ -n \"${{PHOTOCRAFT_CLI:-}}\" ]; then\n  exit 0\nfi\n")).unwrap();
+    assert!(is_a_launcher(&new), "the launcher this build writes");
+    let legacy = format!("{dir}/legacy.command");
+    std::fs::write(&legacy, "#!/bin/sh\n# PhotoCraft droplet: runs the action on the files given (or dropped).\nexec photocraft-cli droplet x\n").unwrap();
+    assert!(is_a_launcher(&legacy), "a pre-rebrand launcher is still a launcher");
+    let hand = format!("{dir}/hand.command");
+    std::fs::write(&hand, "#!/bin/sh\nexec photocraft-cli droplet x\n").unwrap();
+    assert!(is_a_launcher(&hand), "a hand-written launcher keeps its #! line");
+    // The droplet's own log at the launcher's name is not one: UTF-16 big-endian with a BOM.
+    let log = format!("{dir}/run.command");
+    let mut bytes: Vec<u8> = vec![0xFE, 0xFF];
+    bytes.extend("Droplet finished: 1 file.\n".encode_utf16().flat_map(|unit| unit.to_be_bytes()));
+    std::fs::write(&log, &bytes).unwrap();
+    assert!(!is_a_launcher(&log), "a droplet's own log is not a launcher");
+}

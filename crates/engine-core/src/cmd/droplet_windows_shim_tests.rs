@@ -137,9 +137,9 @@ fn windows_cli_is_looked_up_like_an_install_lays_it_out() {
     };
     let named = put("named");
     let beside = put("app");
-    let user = put(r"local\Programs\ArtCraft\Zutfen Photo");
-    let machine = put(r"pf\ArtCraft\Zutfen Photo");
-    let x86 = put(r"pf86\ArtCraft\Zutfen Photo");
+    let user = put(r"local\Programs\ArtCraft\PhotoCraft");
+    let machine = put(r"pf\ArtCraft\PhotoCraft");
+    let x86 = put(r"pf86\ArtCraft\PhotoCraft");
     let on_path = put("bin");
     let mut env: Vec<(&str, String)> = vec![
         ("PHOTOCRAFT_CLI", named.to_string_lossy().into_owned()),
