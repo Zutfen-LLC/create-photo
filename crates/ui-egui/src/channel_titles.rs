@@ -49,7 +49,7 @@ mod tests {
 
     #[test]
     fn stable_drawn_caption_preserves_the_document_only_style_and_dirty_dot() {
-        let stable = "PhotoCraft";
+        let stable = "Zutfen Photo";
         assert_eq!(drawn_title(stable, None, true, false, ""), stable);
         let clean = drawn_title(stable, Some(("work.psd", false)), true, false, "");
         assert_eq!(clean, "work.psd");

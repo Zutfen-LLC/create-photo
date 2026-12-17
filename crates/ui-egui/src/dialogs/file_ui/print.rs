@@ -213,7 +213,7 @@ pub(super) fn driver_properties(
 ) {
     let Some(dialog) = app.framework.dialogs.get_mut::<HostedPrint>() else { return };
     let Some(parent) = parent else {
-        dialog.set_message(Some(Label::from(tl!("Printer Properties needs an open PhotoCraft window."))));
+        dialog.set_message(Some(Label::from(tl!("Printer Properties needs an open Zutfen Photo window."))));
         return;
     };
     let settings = &dialog.state().settings;
@@ -367,7 +367,7 @@ fn sections(fields: &DialogFields, document_profile: Option<Label>, cmyk: bool) 
                     choice(
                         &[
                             (printer_manages, tl!("Printer Manages Colors")),
-                            (photocraft_manages, tl!("PhotoCraft Manages Colors")),
+                            (photocraft_manages, tl!("Zutfen Photo Manages Colors")),
                             (separations, tl!("Separations")),
                             ("noColorManagement", tl!("No Color Management")),
                         ],

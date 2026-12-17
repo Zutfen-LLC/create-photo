@@ -187,7 +187,7 @@ fn frame_convert_dialog(app: &mut PhotocraftApp, id: &str) -> EngineResult<Value
     let rows = frame_convert_rows(&Env::of_root(app.ctx()).units(), (w, h), ppi);
     let (key, title) = (id.to_owned(), Label::from(tl!("Add Frame to Layer")));
     let dialog = crate::dialogs::params::open_param_unsaved(app, id, fields, Value::Null, move |fields| {
-        ParamDialog::command(key.clone(), title.clone(), rows.clone()).values(Bind::bound(fields)).layout(ParamLayout::Stacked).alert_title(tl!("PhotoCraft"))
+        ParamDialog::command(key.clone(), title.clone(), rows.clone()).values(Bind::bound(fields)).layout(ParamLayout::Stacked).alert_title(tl!("Zutfen Photo"))
     });
     Ok(dialog_reply(dialog))
 }
@@ -535,7 +535,7 @@ pub(crate) fn wia_no_device_text(result: &Value) -> Option<(&'static str, &'stat
         Some((tl!("No WIA-compatible device was found."), tl!("Check that the device is connected to the computer and switched on.")))
     } else {
         Some((
-            tl!("PhotoCraft cannot search for WIA devices yet."),
+            tl!("Zutfen Photo cannot search for WIA devices yet."),
             tl!("A connected scanner or camera is not found either; importing through WIA is not available in this version."),
         ))
     }

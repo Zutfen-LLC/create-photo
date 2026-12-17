@@ -7,7 +7,7 @@ use serde_json::json;
 /// The rating and label of the sidecar bytes `bytes`.
 fn marks_of(bytes: &[u8]) -> photocraft_io::camera_raw_xmp::Marks {
     let mut settings = CameraRaw::default();
-    photocraft_io::camera_raw_xmp::load(&mut settings, bytes).expect("a sidecar PhotoCraft reads").marks
+    photocraft_io::camera_raw_xmp::load(&mut settings, bytes).expect("a sidecar Zutfen Photo reads").marks
 }
 
 /// The trash calls the app made, and the app with a trash that records them.

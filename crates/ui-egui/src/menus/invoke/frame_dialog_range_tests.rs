@@ -164,7 +164,7 @@ fn a_decimal_comma_locale_reads_its_own_mark() {
         // The fixture owns its format; changing a process-global catalog would race other tests.
         let (i18n, _) = I18n::new(&[], &["en"]);
         i18n.set_region(&Region::from_tag("de-DE"), Digits::Latin);
-        let host = Host::builder(AppInfo { id: "photocraft-frame-test", name: "PhotoCraft", version: "0" }).i18n(Arc::new(i18n)).build();
+        let host = Host::builder(AppInfo { id: "photocraft-frame-test", name: "Zutfen Photo", version: "0" }).i18n(Arc::new(i18n)).build();
         let mut f = Fixture::new(move |ui| {
             if let Some(app) = shown.borrow_mut().as_mut() {
                 crate::i18n::with_language(crate::i18n::Lang::EN, || crate::dialogs::run(app, ui));

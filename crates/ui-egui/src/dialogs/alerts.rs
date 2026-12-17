@@ -21,7 +21,7 @@ pub(crate) struct AlertOnce {
 struct ResetWarningDialogs;
 
 /// The default title for app alerts.
-const TITLE: &str = "PhotoCraft";
+const TITLE: &str = "Zutfen Photo";
 
 /// Shows `alert` on the host. One alert is open at a time, and the same message opened again while it
 /// is up adds nothing: the open alert's id comes back.

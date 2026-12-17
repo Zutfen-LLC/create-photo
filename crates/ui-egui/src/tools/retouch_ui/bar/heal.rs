@@ -155,7 +155,7 @@ fn overlay_gear(app: &mut PhotocraftApp, ui: &mut egui::Ui) -> Option<RangeAlert
 struct GenerativeOpen(bool);
 
 /// Why Auto and Generative AI on are greyed: no generative fill is wired through craft-ai-integrations yet.
-const NO_GENERATIVE_FILL: &str = "Generative fill is not available in PhotoCraft yet, so the Remove tool fills without generative AI";
+const NO_GENERATIVE_FILL: &str = "Generative fill is not available in Zutfen Photo yet, so the Remove tool fills without generative AI";
 
 /// The Remove tool's Generative AI mode button and its popup (#12558): Mode (Auto, Generative AI on,
 /// Generative AI off) and Generative AI processing (Cloud, Device), the processing greyed while the mode

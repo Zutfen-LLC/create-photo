@@ -92,7 +92,7 @@ fn screen_mode_entries_are_the_shells_commands() {
         assert_eq!(*entry.command(), CommandRef::from(command), "{id}");
         assert!(!entry.path().is_empty(), "{id} keeps its menu path");
     }
-    assert!(entries.iter().all(|e| !crate::shortcut_dispatch::is_screen_mode(&e.command().id)), "no entry fires a PhotoCraft screen-mode row");
+    assert!(entries.iter().all(|e| !crate::shortcut_dispatch::is_screen_mode(&e.command().id)), "no entry fires a Zutfen Photo screen-mode row");
     super::note_recent(&mut app, "view.screenMode.fullScreen");
     assert_eq!(app.ui.palette.recents.first(), Some(&CommandRef::from(ScreenModeCommands::FullScreen)));
 }

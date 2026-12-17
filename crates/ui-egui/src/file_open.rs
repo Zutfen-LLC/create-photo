@@ -445,7 +445,7 @@ impl PhotocraftApp {
             .or_else(|| err.strip_prefix(&name_prefix))
             .unwrap_or(err);
         let msg = if unrecognized_open_reason(reason) {
-            crate::i18n::fmt(tl!("Could not open \"{name}\" because PhotoCraft does not recognize this type of file."), &[("name", &name)])
+            crate::i18n::fmt(tl!("Could not open \"{name}\" because Zutfen Photo does not recognize this type of file."), &[("name", &name)])
         } else {
             let template = "Couldn't open {name}: {error}";
             crate::i18n::fmt(tl!(template), &[("name", &name), ("error", reason)])
@@ -454,7 +454,7 @@ impl PhotocraftApp {
         self.ui.status = msg.clone();
         self.ui.status_error = true;
         let id = crate::jobs_ui::open_failure_id(self);
-        self.framework.dialogs.open(OpenFailureAlert { id, alert: HostedAlert::new(Alert::new("PhotoCraft", msg)) });
+        self.framework.dialogs.open(OpenFailureAlert { id, alert: HostedAlert::new(Alert::new("Zutfen Photo", msg)) });
     }
 
     /// Show "Couldn't place <name>: <error>" as an error (status bar + notice).
