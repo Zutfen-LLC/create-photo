@@ -518,13 +518,21 @@ impl eframe::App for WebShell {
         // after a document switch is dropped at drain time.
         let current_doc = self.app.session.active().map(|st| st.doc.id);
         crate::web_clipboard::set_active_doc(&self.clipboard, current_doc);
-        let keydowns = raw_input
-            .events
-            .iter()
-            .filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command))
-            .count() as u64;
-        crate::web_clipboard::note_keydowns(&self.clipboard, keydowns);
         let typing = ctx.text_edit_focused() || self.app.ui.text_edit.is_some();
+        // Paste keydowns count only outside text fields: a field paste is
+        // served by `clipboard_get_text` and never claims a read, so
+        // counting it would misattribute the next menu claim to a keydown
+        // whose DOM event will never arrive.
+        let keydowns = if typing {
+            0
+        } else {
+            raw_input
+                .events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command))
+                .count() as u64
+        };
+        crate::web_clipboard::note_keydowns(&self.clipboard, keydowns);
         crate::web_clipboard::drain_paste_events(&self.clipboard, &mut raw_input.events, typing, current_doc);
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
@@ -536,7 +544,7 @@ impl eframe::App for WebShell {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some((message, error)) = crate::web_clipboard::take_status(&self.clipboard) {
-            self.app.ui.status = message;
+            self.app.ui.status = i18n::t(&message).to_string();
             self.app.ui.status_error = error;
         }
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
@@ -706,11 +714,14 @@ fn services(
             let state = clipboard.clone();
             Some(Box::new(move || crate::web_clipboard::get_text(&state)))
         },
-        clipboard_set_image: Some(Box::new(|w: u32, h: u32, bytes: &[u8]| {
-            let png = crate::web_clipboard::encode_png(w, h, bytes)?;
-            crate::web_clipboard::spawn_write_image(png);
-            Ok(())
-        })),
+        clipboard_set_image: {
+            let state = clipboard.clone();
+            Some(Box::new(move |w: u32, h: u32, bytes: &[u8]| {
+                let png = crate::web_clipboard::encode_png(w, h, bytes)?;
+                crate::web_clipboard::spawn_write_image(state.clone(), png);
+                Ok(())
+            }))
+        },
         save_prefs: Some(Box::new(save_local_preferences)),
         load_gpu_memo: None,
         save_gpu_memo: None,
