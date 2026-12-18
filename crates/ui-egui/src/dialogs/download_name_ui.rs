@@ -104,16 +104,28 @@ fn format_name(extension: &str) -> String {
     }
 }
 
-/// The stem `typed` names once its extension is folded away: the part before
-/// the last dot, with a name that is only the extension ("." + it, as a dot
-/// file) treated as no stem at all.
+/// The extensions a typed name may fold into the chosen format: the formats
+/// the editor saves and exports. Any other dotted tail is part of the stem,
+/// not an extension (#43/#45 round 2): `shirt.v2` names version two of
+/// `shirt`, so the PSD save is `shirt.v2.psd`.
+fn is_format_extension(tail: &str) -> bool {
+    matches!(tail.to_ascii_lowercase().as_str(), "psd" | "psb" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "webp" | "pcraft" | "ora")
+}
+
+/// The stem `typed` names once its format extension is folded away: the part
+/// before the last dot when that dot separates a format extension (in any
+/// case), the whole name when it doesn't — a dotted stem the format doesn't
+/// own stays in the name — and nothing for a name that is only the extension
+/// ("." + a format extension, as a dot file).
 fn stem_of(typed: &str) -> &str {
     let typed = typed.trim();
     match typed.rsplit_once('.') {
-        Some((head, _)) if !head.is_empty() => head,
+        Some((head, tail)) if is_format_extension(tail) => head,
         // ".psd": no dot-separated stem, so nothing to keep.
-        Some(_) => "",
+        Some((head, _)) if head.is_empty() => "",
         None => typed,
+        // "shirt.v2": not a format extension, so the dots belong to the stem.
+        Some(_) => typed,
     }
 }
 
@@ -122,7 +134,9 @@ fn stem_of(typed: &str) -> &str {
 /// the lowercase one; a typed extension of another format is replaced by the
 /// selected format's — the browser's export follows the name's extension, so a
 /// typed ".png" must not silently turn the layered save chosen into a flat
-/// export. Empty `extension` keeps the typed name as it is.
+/// export. A dotted stem that is not a format extension keeps its dots
+/// (`shirt.v2` saves as `shirt.v2.psd`). Empty `extension` keeps the typed
+/// name as it is.
 pub fn normalized_download_name(typed: &str, extension: &str) -> String {
     let stem = stem_of(typed);
     if extension.is_empty() {
