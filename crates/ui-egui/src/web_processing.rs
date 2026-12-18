@@ -67,7 +67,7 @@ impl Deferred {
     /// The notice's file line: the name and, when known, its size in MB.
     fn file_line(&self) -> String {
         match self.bytes {
-            Some(bytes) => crate::i18n::fmt(tl!("{name}  ({size} MB)"), &[("name", self.name.as_str()), ("size", &format!("{bytes:.0}"))]),
+            Some(bytes) => crate::i18n::fmt(tl!("{name}  ({size} MB)"), &[("name", self.name.as_str()), ("size", &format!("{:.0}", bytes as f64 / 1e6))]),
             None => self.name.clone(),
         }
     }
