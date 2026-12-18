@@ -327,6 +327,22 @@ impl PhotocraftApp {
         self.pick_save_in(suggested, SaveKind::Export, None, Listed::All, None, then)
     }
 
+    /// [`Self::pick_export`] for Quick Export as PNG. The web host
+    /// (`save_name_dialog`) answers the suggested name at once — Quick
+    /// Export's one-action download, as before #45's name form; the form is
+    /// Save As's (#43/#45 round 2). The desktop keeps the platform save
+    /// dialog.
+    pub(crate) fn pick_quick_export(
+        &mut self,
+        suggested: &str,
+        then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static,
+    ) -> Result<Value, String> {
+        if self.services.save_name_dialog {
+            return then(self, suggested.to_owned());
+        }
+        self.pick_export(suggested, then)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn pick_export_folder(&mut self, then: impl FnOnce(&mut Self, String) -> Result<Value, String> + 'static) -> Result<Value, String> {
         let doc = self.session.active();
