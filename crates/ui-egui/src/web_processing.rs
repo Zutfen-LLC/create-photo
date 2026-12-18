@@ -39,6 +39,12 @@ const OPEN_DEFER_BYTES: usize = 8 * 1024 * 1024;
 /// (`photocraft_io::estimate_export_bytes`), so it tracks the real encode cost.
 const SAVE_DEFER_BYTES: u64 = 32 * 1024 * 1024;
 
+/// How long queued work waits before running. The browser may run the pass that
+/// queued the work and the next pass in one rendering update, in which no paint
+/// happens between them; holding the work for a few frames guarantees the notice
+/// was composited on screen before the block starts, whatever the frame scheduling.
+const NOTICE_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// One unit of deferred work: what the notice shows, and the work itself, run
 /// with the app and its context once the notice has been painted.
 pub(crate) struct Deferred {
@@ -51,6 +57,9 @@ pub(crate) struct Deferred {
     /// A save: [`saving_for`] reports it, and the close paths wait on it as
     /// they wait on a background save.
     save: Option<DocId>,
+    /// When the work was queued: it runs no sooner than [`NOTICE_SETTLE`] later,
+    /// so the notice is on screen first.
+    queued_at: web_time::Instant,
     run: DeferredRun,
 }
 
@@ -103,6 +112,7 @@ pub(crate) fn queue_open(
         name: shown,
         bytes: Some(size),
         save: None,
+        queued_at: web_time::Instant::now(),
         run: Box::new(move |app, _ctx| {
             let started = web_time::Instant::now();
             let name = name.clone();
@@ -145,6 +155,7 @@ impl PhotocraftApp {
             name: crate::file_open::display_name(&path),
             bytes: Some(estimate),
             save: Some(doc),
+            queued_at: web_time::Instant::now(),
             run: Box::new(move |app, ctx| {
                 let started = web_time::Instant::now();
                 let r = app.with_document(doc, |app| app.write_document_now(path.clone(), &settings, copy));
@@ -174,13 +185,23 @@ impl PhotocraftApp {
 
 /// Runs one deferred item per frame, early in the frame's logic, and keeps
 /// frames coming while any is left. The pass that runs the work and the one
-/// after it drop their input (the module docs say why).
+/// after it drop their input (the module docs say why). `settle` is how long
+/// queued work must wait before running (see [`NOTICE_SETTLE`]; tests pass
+/// zero).
 pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    tick_with(app, ctx, NOTICE_SETTLE);
+}
+
+/// [`tick`] with an explicit minimum age for queued work.
+pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: std::time::Duration) {
     if app.web_work.settle > 0 {
         app.web_work.settle -= 1;
         ctx.input_mut(|i| i.events.clear());
     }
-    if app.web_work.queue.is_empty() {
+    let Some(work) = app.web_work.queue.first() else { return };
+    if work.queued_at.elapsed() < settle {
+        // The notice is up; let it paint while the work waits out its settle.
+        ctx.request_repaint();
         return;
     }
     let work = app.web_work.queue.remove(0);
@@ -217,10 +238,10 @@ pub(crate) fn queued(app: &PhotocraftApp) -> Vec<(String, String, Option<DocId>)
     app.web_work.queue.iter().map(|w| (w.label.clone(), w.name.clone(), w.save)).collect()
 }
 
-/// Run the queue exactly as [`tick`] does, for tests: one item per call.
+/// Run the queue as [`tick`] does with no settle, for tests: one item per call.
 #[cfg(test)]
 pub(crate) fn run_one(app: &mut PhotocraftApp, ctx: &egui::Context) {
-    tick(app, ctx);
+    tick_with(app, ctx, std::time::Duration::ZERO);
 }
 
 #[cfg(test)]
@@ -328,6 +349,52 @@ mod tests {
         run_pass(&mut app, after);
         assert_eq!(app.ui.tool, tool_before, "the settling pass's input is dropped too");
         run_pass(&mut app, Default::default());
+    }
+
+    /// The notice's own frame, as a user sees it: the title, the file line, the bar and the
+    /// local-only note are in the pass's accessibility tree (`ui.screenshot`-equivalent
+    /// evidence, per the accessibility standard), and no cancel is offered.
+    #[test]
+    fn the_notice_shows_its_texts_and_no_cancel() {
+        use egui::accesskit::Role;
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT as _, Queryable};
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
+        crate::theme::install_fonts(app.ctx());
+        crate::theme::apply(app.ctx(), &crate::theme::AppTheme::pro());
+        queue_open(&mut app, "shirt-mockup.psd".into(), vec![0; 9 * 1024 * 1024], None, None, None);
+        let mut h = Harness::builder()
+            .with_context(app.ctx().clone())
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_ui_state(|ui, app: &mut Box<PhotocraftApp>| overlay(app, ui), app);
+        h.run_steps(2);
+        let texts = |h: &Harness<Box<PhotocraftApp>>| {
+            h.query_all_by_role(Role::Label).map(|n| n.accesskit_node().label().unwrap_or_default().to_string()).collect::<Vec<_>>()
+        };
+        let shown = texts(&h);
+        assert!(shown.iter().any(|t| t.contains("Opening document")), "the title: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("shirt-mockup.psd")), "the file line: {shown:?}");
+        assert!(shown.iter().any(|t| t.contains("Processing locally in your browser")), "the note: {shown:?}");
+        assert!(!shown.iter().any(|t| t.eq_ignore_ascii_case("cancel")), "no cancel is offered: {shown:?}");
+        let _ = Role::ProgressIndicator;
+    }
+
+    /// Queued work waits out the settle first: the notice is on screen before the
+    /// block, whatever frame scheduling the browser does.
+    #[test]
+    fn queued_work_waits_out_its_settle_before_running() {
+        let (mut app, written) = app();
+        app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
+        let doc = app.session.active().unwrap().doc.id;
+        app.queue_deferred_save(doc, "settled.psd".into(), &Default::default(), false, 64 * 1024 * 1024);
+        let ctx = app.ctx().clone();
+        crate::testing::run_ui(&ctx, Default::default(), |ui| tick_with(&mut app, ui.ctx(), std::time::Duration::from_secs(1)));
+        assert_eq!(queued(&app).len(), 1, "the work waits while its settle is not up");
+        assert!(written.borrow().is_empty());
+        crate::testing::run_ui(&ctx, Default::default(), |ui| tick_with(&mut app, ui.ctx(), std::time::Duration::ZERO));
+        assert!(queued(&app).is_empty(), "it runs once the settle is up");
+        assert_eq!(*written.borrow(), ["settled.psd"]);
     }
 
     /// A failed queued save reports its error and clears the queue.
