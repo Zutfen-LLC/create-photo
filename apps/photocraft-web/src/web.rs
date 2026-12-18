@@ -30,7 +30,7 @@ const OPEN_EXTS: &[&str] = &[
 ];
 const SVG_EXTS: &[&str] = &["svg", "svgz"];
 /// Set once the module has trapped: the page is dead, so nothing is left to protect.
-static STOPPED: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOPPED: AtomicBool = AtomicBool::new(false);
 const CANVAS_ID: &str = "photocraft_canvas";
 
 /// Fonts the host serves next to the page (`photocraft_ui_egui::served_fonts`): craft-fonts' manifest
@@ -107,7 +107,10 @@ pub fn start() {
                     let actions_revision = session.actions().list.revision();
                     preset_warnings.extend(warnings);
                     let drag = listen_drag(&pen_target);
-                    let mut services = services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag));
+                    let clipboard = crate::web_clipboard::ClipboardState::new_shared();
+                    crate::web_clipboard::listen_paste(clipboard.clone(), cc.egui_ctx.clone());
+                    let mut services =
+                        services(inbox.clone(), place_inbox.clone(), drag_pos_service(pen_target.clone(), drag), clipboard.clone(), cc.egui_ctx.clone());
                     let mut initial = Some(load_initial_preferences(&presets, database.is_some() && !session.actions().list.actions().is_empty()));
                     services.load_prefs = Some(Box::new(move || initial.take().unwrap_or_else(stored_preferences)));
                     let mut app = PhotocraftApp::with_context(cc.egui_ctx.clone(), session, services);
@@ -133,6 +136,7 @@ pub fn start() {
                     guard_unload(unsaved.clone());
                     Ok(Box::new(WebShell {
                         app,
+                        clipboard,
                         inbox,
                         place_inbox,
                         unsaved,
@@ -412,6 +416,8 @@ async fn fetch_bytes(url: &str, integrity: Option<&str>) -> Result<Vec<u8>, Stri
 /// so the app's own drop path can't handle them) and feed them through the inboxes.
 struct WebShell {
     app: Box<PhotocraftApp>,
+    /// Captured browser clipboard paste state (see `web_clipboard`).
+    clipboard: crate::web_clipboard::SharedClipboard,
     /// Dropped files to open as documents.
     inbox: Inbox,
     /// Dropped files to place on the active document's canvas.
@@ -505,6 +511,9 @@ impl WebShell {
 
 impl eframe::App for WebShell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // A captured browser paste owns this frame's paste keys (see `web_clipboard`).
+        let typing = ctx.text_edit_focused() || self.app.ui.text_edit.is_some();
+        crate::web_clipboard::drain_paste_events(&self.clipboard, &mut raw_input.events, typing);
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
@@ -514,6 +523,10 @@ impl eframe::App for WebShell {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some((message, error)) = crate::web_clipboard::take_status(&self.clipboard) {
+            self.app.ui.status = message;
+            self.app.ui.status_error = error;
+        }
         let dropped = ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files));
         if !dropped.is_empty() {
             let names: Vec<String> =
@@ -610,7 +623,13 @@ impl eframe::App for WebShell {
     }
 }
 
-fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egui::CursorPosFn) -> Services {
+fn services(
+    inbox: Inbox,
+    place_inbox: PlaceInbox,
+    cursor_pos: photocraft_ui_egui::CursorPosFn,
+    clipboard: crate::web_clipboard::SharedClipboard,
+    ctx: egui::Context,
+) -> Services {
     Services {
         import: Some(Box::new(|name: &str, bytes: &[u8], opts: &photocraft_io::ImportOptions| {
             photocraft_io::import_with_options(name, bytes, opts).map(|r| (r.document, r.warnings)).map_err(|e| e.to_string())
@@ -660,6 +679,26 @@ fn services(inbox: Inbox, place_inbox: PlaceInbox, cursor_pos: photocraft_ui_egu
         inbox: Some(inbox),
         place_inbox: Some(place_inbox),
         cursor_pos: Some(cursor_pos),
+        // Captured paste events and `clipboard.read()` feed the app's own
+        // clipboard import; nothing is read until a paste asks for it.
+        clipboard_get_image: {
+            let state = clipboard.clone();
+            let ctx = ctx.clone();
+            Some(Box::new(move || {
+                let read_state = state.clone();
+                let read_ctx = ctx.clone();
+                crate::web_clipboard::get_image(&state, &move || crate::web_clipboard::spawn_read(read_state.clone(), read_ctx.clone()))
+            }))
+        },
+        clipboard_get_text: {
+            let state = clipboard.clone();
+            Some(Box::new(move || crate::web_clipboard::get_text(&state)))
+        },
+        clipboard_set_image: Some(Box::new(|w: u32, h: u32, bytes: &[u8]| {
+            let png = crate::web_clipboard::encode_png(w, h, bytes)?;
+            crate::web_clipboard::spawn_write_image(png);
+            Ok(())
+        })),
         save_prefs: Some(Box::new(save_local_preferences)),
         load_gpu_memo: None,
         save_gpu_memo: None,
