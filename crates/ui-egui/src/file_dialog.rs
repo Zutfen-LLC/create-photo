@@ -669,17 +669,34 @@ impl PhotocraftApp {
     }
 
     /// Opens each picked file's contents as its own document, in name order (like
-    /// [`Self::open_paths`]), reporting each failure. A file big enough to open
-    /// under the web build's processing notice is queued for the next frame
-    /// ([`web_processing`]) instead of blocking this one.
+    /// [`Self::open_paths`]), reporting each failure. A batch holding any file big
+    /// enough to open under the web build's processing notice queues the whole
+    /// batch ([`Self::open_batch`]), so a mixed-size batch still opens in order.
     fn open_contents(&mut self, mut files: Vec<(String, Vec<u8>)>) {
         files.sort_by(|a, b| crate::file_open::natural_cmp(&a.0, &b.0));
+        self.open_batch(files);
+    }
+
+    /// Opens each file as its own document in the order given, reporting each
+    /// failure. A batch holding any file big enough for the web build's
+    /// processing notice queues the WHOLE batch in that order
+    /// ([`web_processing::queue_open`]): opening the small files inline while a
+    /// large one waits would open the batch out of order and leave the wrong
+    /// document active. A batch with no such file opens inline exactly as
+    /// before, so quick opens never flash the notice.
+    pub(crate) fn open_batch(&mut self, files: Vec<(String, Vec<u8>)>) {
+        self.open_batch_with(files, &crate::web_processing::opens_deferred);
+    }
+
+    /// [`Self::open_batch`] with the deferral gate injected, for tests (the
+    /// production gate is wasm-only, like [`web_processing::tick_with`]'s
+    /// settle parameter).
+    pub(crate) fn open_batch_with(&mut self, files: Vec<(String, Vec<u8>)>, defers: &dyn Fn(usize) -> bool) {
+        let deferred = files.iter().any(|(_, bytes)| defers(bytes.len()));
         for (name, bytes) in files {
-            if crate::web_processing::opens_deferred(bytes.len()) {
+            if deferred {
                 crate::web_processing::queue_open(self, name, bytes, None, None, None);
-                continue;
-            }
-            if let Err(e) = self.open_bytes(&name, &bytes) {
+            } else if let Err(e) = self.open_bytes(&name, &bytes) {
                 self.open_failed(&name, &e);
             }
         }
@@ -890,6 +907,10 @@ mod tests;
 #[cfg(test)]
 #[path = "file_dialog/open_as_single_file_tests.rs"]
 mod open_as_single_file_tests;
+
+#[cfg(test)]
+#[path = "file_dialog/mixed_batch_open_tests.rs"]
+mod mixed_batch_open_tests;
 
 #[cfg(test)]
 #[path = "file_dialog/place_title_tests.rs"]

@@ -94,6 +94,13 @@ pub(crate) fn saves_deferred(estimate: u64) -> bool {
     cfg!(target_arch = "wasm32") && estimate >= SAVE_DEFER_BYTES
 }
 
+/// Whether deferred work is queued (the notice is up): shortcuts refuse while
+/// it is, so nothing starts from keys aimed at a static notice (#43/#45
+/// round 2).
+pub(crate) fn busy(app: &PhotocraftApp) -> bool {
+    !app.web_work.queue.is_empty()
+}
+
 /// Queue an open of `bytes` under the notice; the work runs in the next frame's
 /// logic ([`tick`]) through the same open the inline path takes, so prompts,
 /// warnings, failures and the document identity all behave exactly as inline.
@@ -199,6 +206,12 @@ pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: st
         ctx.input_mut(|i| i.events.clear());
     }
     let Some(work) = app.web_work.queue.first() else { return };
+    // The notice is up across the whole queue: input any of these passes is
+    // handed is dropped, so a click aimed at the notice never lands on the
+    // document that appears under it and a keypress during a later item's
+    // wait starts nothing (#43/#45 round 2). The fired shortcuts are refused
+    // separately (`busy`, in `shortcuts::handle`).
+    ctx.input_mut(|i| i.events.clear());
     if work.queued_at.elapsed() < settle {
         // The notice is up; let it paint while the work waits out its settle.
         ctx.request_repaint();
@@ -206,7 +219,6 @@ pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: st
     }
     let work = app.web_work.queue.remove(0);
     (work.run)(app, ctx);
-    ctx.input_mut(|i| i.events.clear());
     app.web_work.settle = 1;
     if !app.web_work.queue.is_empty() {
         ctx.request_repaint();

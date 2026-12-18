@@ -386,7 +386,13 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
 pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let fired = std::mem::take(&mut app.framework.fired);
     let declined = std::mem::take(&mut app.framework.declined);
-    if crate::screen_picker::busy(app) {
+    if crate::screen_picker::busy(app) || crate::web_processing::busy(app) {
+        // The screen picker and the web build's processing notice own the
+        // window while they are up: nothing starts from keys aimed at them
+        // (#43/#45 round 2 — the notice drops the passes' input in
+        // `web_processing::tick`; the keys' fired commands are refused here,
+        // so a shortcut recorded before the pass cannot start a duplicate
+        // save or an edit under the notice).
         return;
     }
     crate::shortcut_dispatch::run_fired(app, ctx, &fired);

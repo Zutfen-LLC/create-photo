@@ -134,17 +134,11 @@ impl PhotocraftApp {
         }
         let arrived: Vec<(String, Vec<u8>)> =
             self.services.inbox.as_ref().map(|q| std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
-        for (name, bytes) in arrived {
-            // A dropped file big enough to open under the web build's processing notice is
-            // queued for the next frame (`web_processing`), which paints the notice first.
-            if crate::web_processing::opens_deferred(bytes.len()) {
-                crate::web_processing::queue_open(self, name, bytes, None, None, None);
-                continue;
-            }
-            if let Err(e) = self.open_bytes(&name, &bytes) {
-                self.open_failed(&name, &e);
-            }
-        }
+        // Dropped files open in arrival order; a batch holding a file big
+        // enough for the web build's processing notice queues the whole batch
+        // ([`file_dialog::open_batch`]), so the small drops cannot overtake a
+        // large one and the last drop stays the active document.
+        self.open_batch(arrived);
         // Web drops onto the canvas, read since the last frame: placed below, one at a time.
         self.queue_web_places();
         // Finder double-click / Open With / Dock drops (macOS open-documents events).
