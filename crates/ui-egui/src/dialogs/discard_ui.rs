@@ -435,8 +435,15 @@ pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
     if !app.framework.dialogs.is_open::<HostedUnsavedChangesDialog>() {
         // The downloaded-copy question replaces the plain wording while the document is
-        // unchanged since its download (retried each pass if another prompt holds the slot).
+        // unchanged since its download (retried each pass if another prompt holds the slot),
+        // and names the file the download was named after.
         if !matches!(scope, CloseScope::Revert) && crate::dialogs::downloaded_ui::qualifies(app, doc) {
+            let name = app
+                .downloads
+                .get(&doc)
+                .map(|downloaded| crate::file_open::display_name(&downloaded.path))
+                .filter(|named| !named.is_empty())
+                .unwrap_or_else(|| name.clone());
             crate::dialogs::downloaded_ui::ask(app, doc, &name, matches!(scope, CloseScope::Quit));
             if let Some(p) = app.discard.as_mut() {
                 p.asked = Some(doc);

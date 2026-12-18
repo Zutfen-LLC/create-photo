@@ -126,21 +126,6 @@ pub(crate) fn download_of(app: &PhotocraftApp, doc: DocId) -> Option<(u64, Strin
     app.downloads.get(&doc).map(|d| (d.revision, d.path.clone()))
 }
 
-/// The question's buttons, for tests.
-#[cfg(test)]
-pub(crate) const CHOICES: [&str; 3] = ["Download again", "Close without downloading again", "Cancel"];
-
-/// The message the question shows, for tests.
-#[cfg(test)]
-pub(crate) fn message_for(name: &str) -> String {
-    crate::i18n::fmt(
-        tl!(
-            "A download of \u{201c}{name}\u{201d} was requested. The browser can\u{2019}t confirm it finished \u{2014} check your Downloads folder for the file before closing."
-        ),
-        &[("name", name)],
-    )
-}
-
 /// The document the open downloaded-copy question asks about, for tests.
 #[cfg(test)]
 pub(crate) fn asking(app: &PhotocraftApp) -> Option<DocId> {

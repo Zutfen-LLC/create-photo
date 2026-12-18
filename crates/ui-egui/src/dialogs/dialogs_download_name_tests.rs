@@ -50,13 +50,6 @@ fn still_open(app: &PhotocraftApp, id: craft::ui::dialog::DialogId) -> bool {
     app.framework.dialogs.get_by_id::<HostedParamDialog>(id).is_some()
 }
 
-/// The service's written paths, recorded by the write closure through a thread
-/// the app's own services hold: read from the app's status and downloads marker
-/// instead (the closure's capture is private to `app`).
-fn written_names() -> Vec<String> {
-    Vec::new()
-}
-
 #[test]
 fn the_form_opens_with_the_documents_suggested_name() {
     let mut app = app();

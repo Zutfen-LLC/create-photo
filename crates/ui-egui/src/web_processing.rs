@@ -26,6 +26,9 @@ use photocraft_doc::DocId;
 
 use crate::{ExportSettings, PhotocraftApp};
 
+/// The work a deferred item runs, once the notice has been painted.
+type DeferredRun = Box<dyn FnOnce(&mut PhotocraftApp, &egui::Context)>;
+
 /// Files at least this size open under the notice: below it an import finishes
 /// within a couple of frames, and a notice would only flash. The ~89 MB owner
 /// document and every qualification fixture sit far above it.
@@ -48,7 +51,7 @@ pub(crate) struct Deferred {
     /// A save: [`saving_for`] reports it, and the close paths wait on it as
     /// they wait on a background save.
     save: Option<DocId>,
-    run: Box<dyn FnOnce(&mut PhotocraftApp, &egui::Context)>,
+    run: DeferredRun,
 }
 
 impl Deferred {

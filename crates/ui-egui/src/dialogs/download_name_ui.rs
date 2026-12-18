@@ -21,18 +21,19 @@ use crate::PhotocraftApp;
 /// The hosted form's key (the "command" its family owns).
 pub const KEY: &str = "file.downloadName";
 
-/// What a save waiting on the name form keeps: its continuation, the suggested
-/// name and the extension of the format the save already chose.
+/// What a save waiting on the name form keeps: its continuation and the
+/// extension of the format the save already chose.
 pub(crate) struct SaveNameAsk {
     /// The save's continuation, run with the confirmed name as the file
     /// dialog's answer would run it.
-    then: Box<dyn FnOnce(&mut PhotocraftApp, String) -> Result<Value, String>>,
-    /// The name the save suggested (the document's own, or its download name).
-    suggested: String,
+    pub(crate) then: SaveThen,
     /// The chosen format's extension, lowercase: the saved name's extension,
     /// whatever was typed (the format the save already selected is kept).
-    extension: String,
+    pub(crate) extension: String,
 }
+
+/// A parked save's continuation: the name it is run with is the download's.
+pub(crate) type SaveThen = Box<dyn FnOnce(&mut PhotocraftApp, String) -> Result<Value, String>>;
 
 /// Whether the hosted name form is open.
 pub(crate) fn open(app: &PhotocraftApp) -> bool {
@@ -59,7 +60,7 @@ pub(crate) fn ask(
     let extension = extension_of(&shown).unwrap_or_else(|| "psd".into());
     let initial = shown.clone();
     let row_extension = extension.clone();
-    app.save_name = Some(SaveNameAsk { then: Box::new(then), suggested: shown, extension });
+    app.save_name = Some(SaveNameAsk { then: Box::new(then), extension });
     let fields = DialogFields::new();
     crate::dialogs::params::open_param_unsaved(app, KEY, fields, Value::Null, move |fields| {
         ParamDialog::command(
@@ -168,7 +169,7 @@ pub(crate) fn run(app: &mut PhotocraftApp, _ctx: &egui::Context, result: ParamRe
     let Some(ask) = app.save_name.take() else { return };
     let typed = result.fields.text("name").unwrap_or_default().to_owned();
     let name = normalized_download_name(&typed, &ask.extension);
-    match (ask.then)(app, name.clone()) {
+    match (ask.then)(app, name) {
         Ok(_) => {}
         Err(e) if e == crate::file_dialog::CANCELLED => {}
         Err(e) => {

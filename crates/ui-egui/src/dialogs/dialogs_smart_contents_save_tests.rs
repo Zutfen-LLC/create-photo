@@ -4,7 +4,7 @@
 //! document, so no name is asked for and nothing is downloaded.
 
 use craft::ui::patterns::form_dialogs::HostedParamDialog;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
 
 use crate::{PhotocraftApp, Services};
