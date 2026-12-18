@@ -15,7 +15,10 @@
 //! browser.
 //!
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use photocraft_doc::DocId;
 
 /// Decoded straight RGBA8 clipboard image: width, height, pixels.
 pub(crate) type ClipboardImage = (u32, u32, Vec<u8>);
@@ -53,8 +56,33 @@ pub(crate) struct ClipboardState {
     text: Option<String>,
     /// The last capture held a clipboard with no image (text or nothing).
     known_empty: bool,
-    /// A browser read is under way; a second one must not start.
-    read_in_flight: bool,
+    /// The generation whose browser read or decode is under way, if any.
+    /// Owned by generation so a superseding capture can release it and a
+    /// stale completion can never clear a newer read's ownership.
+    in_flight: Option<u64>,
+    /// Generations of keydown paste gestures whose DOM `paste` event has
+    /// not been captured yet, oldest first. Browsers dispatch paste events
+    /// in keydown order, so each event matches the oldest outstanding
+    /// keydown: that is what tells a late event belonging to an already
+    /// completed gesture from a new deliberate paste.
+    awaiting_events: VecDeque<u64>,
+    /// Paste actions claimed for the current generation (keydown claims,
+    /// menu claims, event-only captures, keydowns queued while a read was
+    /// in flight). Each claimed action pastes exactly once.
+    expected_pastes: u64,
+    /// Completions of the current generation that have already triggered
+    /// their paste tap.
+    triggered_pastes: u64,
+    /// Ctrl+V/Cmd+V presses the shell counted in raw input but no claim
+    /// has consumed yet: the next claim is the keydown's, not the menu's.
+    keydowns_pending: u64,
+    /// The document active when the current generation began. A completion
+    /// landing after a document switch or closure must not paste into the
+    /// document that happens to be active then.
+    generation_doc: Option<DocId>,
+    /// The document active at the last frame boundary, stamped onto each
+    /// new generation by claims and captures.
+    active_doc: Option<DocId>,
     /// Bumped by every capture and read start: a completion from an older
     /// generation is stale (the clipboard changed since it began).
     generation: u64,
@@ -69,36 +97,22 @@ pub(crate) struct ClipboardState {
     /// Any other paste call reads the system clipboard live first, so a
     /// menu paste never inserts an image copied over since the capture.
     serve_once: bool,
-    /// The generation whose completion already triggered its one paste.
-    /// A keydown can reach the app before its paste event does, starting a
-    /// live read for the same gesture the capture then joins; whichever
-    /// completion lands first pastes, the other only refreshes the cache.
-    triggered: Option<u64>,
     /// A message for the status line, drained by the shell into the app.
     status: Option<(String, bool)>,
-    /// Frames drained so far; the clock for duplicate suppression.
-    frame: u64,
-    /// Fingerprint of the last image a completion pasted, and its frame.
-    last_pasted: Option<(u64, u64)>,
 }
 
-/// Two completions of one paste gesture can land under different
-/// generations when the live read finishes before its paste event is
-/// captured (Firefox). An identical image completing again within this
-/// many frames is that same gesture, not a new paste.
-const DUPLICATE_WINDOW_FRAMES: u64 = 120;
-
-fn image_fingerprint(image: &ClipboardImage) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
-    };
-    mix(&image.0.to_le_bytes());
-    mix(&image.1.to_le_bytes());
-    mix(&image.2);
-    hash
+/// The outcome of claiming a browser read for a paste action.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum Claim {
+    /// A new read started for this generation; spawn it.
+    Started(u64),
+    /// A read is already under way for this generation and the action
+    /// queued behind it; its completion pastes for this action too.
+    Queued(u64),
+    /// A read is under way and this action (a menu paste) coalesces into
+    /// it: no second read, and the in-flight message stands.
+    Blocked,
 }
 
 pub(crate) type SharedClipboard = Arc<Mutex<ClipboardState>>;
@@ -108,28 +122,71 @@ impl ClipboardState {
         Arc::default()
     }
 
+    /// Start a fresh generation: counters reset, stamped with the
+    /// document active at this frame boundary.
+    fn begin_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.expected_pastes = 0;
+        self.triggered_pastes = 0;
+        self.generation_doc = self.active_doc;
+        self.generation
+    }
+
     /// Record a DOM `paste` capture. Returns the generation an image read
     /// started in this capture belongs to, when it holds an image.
     fn on_paste_event(&mut self, image_mime: Option<&str>, text: Option<String>) -> Option<u64> {
         self.text = text.filter(|t| !t.is_empty());
         match image_mime {
             Some(_) => {
-                // A read already under way belongs to this same paste: the
-                // keydown reached the app first and started it. Join its
-                // generation so the two completions paste once, not twice.
-                if !self.read_in_flight {
-                    self.generation = self.generation.wrapping_add(1);
+                // Match the event to the oldest keydown gesture still
+                // awaiting its event. That gesture's generation owns this
+                // event whether its read is still running, already pasted
+                // (the Firefox race: read first, event second), or already
+                // superseded (stale: the decode must not paste or clear a
+                // newer generation's state).
+                if let Some(joined) = self.awaiting_events.pop_front() {
+                    if joined == self.generation {
+                        self.image = None;
+                        self.serve_once = false;
+                        self.known_empty = false;
+                        self.suppress_paste = true;
+                    }
+                    return Some(joined);
                 }
+                if self.in_flight.is_some() && self.generation_doc.is_some() {
+                    // A menu read is under way and this event carries its
+                    // own paste action: both completions paste, once each.
+                    // (A document-less generation is a clipboard-size probe
+                    // for File > New, not a paste action: the event below
+                    // supersedes it instead of joining.)
+                    self.expected_pastes += 1;
+                    self.image = None;
+                    self.serve_once = false;
+                    self.known_empty = false;
+                    self.suppress_paste = true;
+                    return Some(self.generation);
+                }
+                // An event with no keydown claim behind it (the capture
+                // beat the keydown's frame, or a browser-native paste):
+                // its own gesture and generation.
+                let generation = self.begin_generation();
+                self.expected_pastes = 1;
+                self.in_flight = Some(generation);
                 self.image = None;
                 self.serve_once = false;
                 self.known_empty = false;
-                self.read_in_flight = true;
                 self.suppress_paste = true;
-                Some(self.generation)
+                Some(generation)
             }
             None => {
-                // The clipboard no longer holds the image we captured before.
-                self.generation = self.generation.wrapping_add(1);
+                // This event is the oldest unmatched keydown's event (if
+                // any): consume it, then supersede whatever image read
+                // was under way. Releasing the in-flight ownership here is
+                // what keeps the stale completion from blocking later
+                // reads; its completion arrives as stale and is ignored.
+                self.awaiting_events.pop_front();
+                self.begin_generation();
+                self.in_flight = None;
                 self.image = None;
                 self.known_empty = true;
                 None
@@ -137,62 +194,85 @@ impl ClipboardState {
         }
     }
 
-    /// A decoded image from `generation` is ready: serve it and paste once.
+    /// A decoded image from `generation` is ready. Pastes once per paste
+    /// action claimed for the generation; extra completions of an already
+    /// satisfied action only refresh the cache.
     fn complete_image(&mut self, generation: u64, image: ClipboardImage, text: Option<String>) {
+        if self.in_flight == Some(generation) {
+            self.in_flight = None;
+        }
         if generation != self.generation {
             return;
         }
-        let fingerprint = image_fingerprint(&image);
-        let duplicate = self.last_pasted.is_some_and(|(fp, frame)| fp == fingerprint && self.frame.wrapping_sub(frame) < DUPLICATE_WINDOW_FRAMES);
         self.image = Some(image);
         self.serve_once = false;
         self.text = text.filter(|t| !t.is_empty());
         self.known_empty = false;
-        self.read_in_flight = false;
-        if self.triggered == Some(generation) {
-            // This gesture already pasted; refresh the cache only.
-        } else if duplicate {
-            self.triggered = Some(generation);
-        } else {
-            self.triggered = Some(generation);
-            self.last_pasted = Some((fingerprint, self.frame));
+        if self.triggered_pastes < self.expected_pastes {
+            self.triggered_pastes += 1;
             self.trigger_paste = true;
         }
     }
 
-    /// Claim one asynchronous `clipboard.read()` if none is under way.
+    /// Claim a browser read for one paste action. A keydown press the
+    /// shell counted makes the claim the keydown's (its DOM event is
+    /// expected and queued for matching); otherwise it is a menu claim.
+    /// While a read runs, a keydown queues behind it instead of starting
+    /// a second one; a menu claim coalesces into the running read.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn claim_read(&mut self) -> Option<u64> {
-        if self.read_in_flight {
-            return None;
+    fn claim_read(&mut self) -> Claim {
+        let from_keydown = self.keydowns_pending > 0;
+        if from_keydown {
+            self.keydowns_pending -= 1;
         }
-        self.generation = self.generation.wrapping_add(1);
-        self.read_in_flight = true;
-        Some(self.generation)
+        // A document-less flight is an internal clipboard-size probe (the
+        // File > New preset), not a paste action: a real paste claim
+        // supersedes it rather than queueing behind it, and the probe's
+        // completion arrives stale.
+        let probe_flight = self.in_flight.is_some() && self.generation_doc.is_none();
+        if let Some(generation) = self.in_flight.filter(|_| !probe_flight) {
+            if from_keydown {
+                self.awaiting_events.push_back(generation);
+                self.expected_pastes += 1;
+                return Claim::Queued(generation);
+            }
+            return Claim::Blocked;
+        }
+        let generation = self.begin_generation();
+        self.expected_pastes = 1;
+        self.in_flight = Some(generation);
+        if from_keydown {
+            self.awaiting_events.push_back(generation);
+        }
+        Claim::Started(generation)
     }
 
     /// A `clipboard.read()` finished with no usable image: text, empty, or a
     /// refused/unavailable read, each reported as its own message.
     #[cfg(any(target_arch = "wasm32", test))]
     fn complete_read_without_image(&mut self, generation: u64, text: Option<String>, message: (String, bool)) {
-        if generation != self.generation || self.triggered == Some(generation) {
+        if self.in_flight == Some(generation) {
+            self.in_flight = None;
+        }
+        if generation != self.generation || self.triggered_pastes > 0 {
             return;
         }
         self.image = None;
         self.text = text.filter(|t| !t.is_empty());
         self.known_empty = true;
-        self.read_in_flight = false;
         self.status = Some(message);
     }
 
     /// A read or decode failed: keep the internal copy usable by reporting
     /// the failure instead of an empty clipboard.
     fn complete_failure(&mut self, generation: u64, message: String) {
-        if generation != self.generation || self.triggered == Some(generation) {
+        if self.in_flight == Some(generation) {
+            self.in_flight = None;
+        }
+        if generation != self.generation || self.triggered_pastes > 0 {
             return;
         }
         self.image = None;
-        self.read_in_flight = false;
         self.status = Some((message, true));
     }
 }
@@ -208,23 +288,29 @@ pub(crate) enum Get {
     Image(ClipboardImage),
     /// The clipboard verifiably holds no image right now.
     Empty,
-    /// A browser read must start (menu paste with nothing captured yet).
+    /// A browser read must start (paste with nothing captured yet).
     Read,
-    /// Report this message instead of pasting.
-    Fail(String),
+    /// A read is already under way for this paste action.
+    InFlight,
 }
 
 /// Decide a paste read from the state. `known_empty` answers once, so a menu
 /// paste long after a text paste tries a real read instead of trusting it.
 fn decide(state: &mut ClipboardState) -> Get {
+    if state.serve_once && state.generation_doc != state.active_doc {
+        // Armed by a tap for another document context (a clipboard-size
+        // probe completing on the home screen): never serve it here. The
+        // paste that brought us reads the clipboard live instead.
+        state.serve_once = false;
+    }
     if state.serve_once
         && let Some(image) = &state.image
     {
         state.serve_once = false;
         return Get::Image(image.clone());
     }
-    if state.read_in_flight {
-        return Get::Fail(READING_MESSAGE.to_string());
+    if state.in_flight.is_some() {
+        return Get::InFlight;
     }
     if state.known_empty {
         state.known_empty = false;
@@ -249,7 +335,12 @@ pub(crate) fn get_image(state: &SharedClipboard, start_read: &(dyn Fn() + Send +
             start_read();
             Err(NOT_READY_MESSAGE.to_string())
         }
-        Get::Fail(message) => Err(message),
+        Get::InFlight => {
+            // Register this paste action with the running read (a keydown
+            // queues behind it; a menu action coalesces), then report.
+            start_read();
+            Err(READING_MESSAGE.to_string())
+        }
     }
 }
 
@@ -263,21 +354,50 @@ pub(crate) fn get_text(state: &SharedClipboard) -> Result<Option<String>, String
     Ok(lock(state).text.clone().filter(|t| !t.is_empty()))
 }
 
+/// Count Ctrl+V/Cmd+V presses in this frame's raw input, so the next
+/// claim is attributed to the keydown (whose DOM paste event must still be
+/// matched) rather than to a menu paste.
+pub(crate) fn note_keydowns(state: &SharedClipboard, count: u64) {
+    if count > 0 {
+        lock(state).keydowns_pending += count;
+    }
+}
+
+/// Stamp the document active at this frame boundary. Claims and captures
+/// take their originating document from here; the shell re-checks it when
+/// a completion's tap is drained.
+pub(crate) fn set_active_doc(state: &SharedClipboard, doc: Option<DocId>) {
+    let mut state = lock(state);
+    if state.active_doc != doc {
+        state.active_doc = doc;
+    }
+}
+
 /// Withdraw this frame's egui paste keys while a captured image is being
-/// decoded, and inject one Paste tap when a decoded image is waiting. The
-/// keydown preceding a DOM paste reaches egui first and would otherwise run
-/// the paste command against whatever the internal clipboard holds; the
-/// injected tap runs it once the capture is ready. A text paste into a
-/// focused field keeps egui's own `Paste` event untouched.
-pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: bool) {
-    let (suppress, trigger) = {
+/// decoded, and inject one Paste tap for each decoded image still owed a
+/// paste. The keydown preceding a DOM paste reaches egui first and would
+/// otherwise run the paste command against whatever the internal clipboard
+/// holds; the injected tap runs it once the capture is ready. A text paste
+/// into a focused field keeps egui's own `Paste` event untouched.
+///
+/// A pending tap is dropped when the document has switched or closed since
+/// its gesture began, or when focus has moved into a text field: the
+/// gesture's context is gone, and the next deliberate paste reads fresh.
+pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: bool, current_doc: Option<DocId>) {
+    let (suppress, inject) = {
         let mut state = lock(state);
-        state.frame = state.frame.wrapping_add(1);
         let trigger = std::mem::take(&mut state.trigger_paste);
         if trigger {
+            // The tap accounts for one counted keydown that no claim
+            // consumed (the capture-first path); saturating because the
+            // claim-first path already consumed it.
+            state.keydowns_pending = state.keydowns_pending.saturating_sub(1);
+        }
+        let inject = trigger && !typing && state.generation_doc == current_doc;
+        if inject {
             state.serve_once = true;
         }
-        (std::mem::take(&mut state.suppress_paste), trigger)
+        (std::mem::take(&mut state.suppress_paste), inject)
     };
     if suppress {
         events.retain(|e| match e {
@@ -287,7 +407,7 @@ pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui:
             _ => true,
         });
     }
-    if trigger {
+    if inject {
         let press = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
         let release = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND };
         events.insert(0, release);
@@ -420,9 +540,13 @@ async fn read_system_clipboard() -> Result<(Option<ClipboardImage>, Option<Strin
 pub(crate) fn spawn_read(state: SharedClipboard, ctx: egui::Context) {
     let generation = {
         let mut state = lock(&state);
-        state.claim_read()
+        match state.claim_read() {
+            Claim::Started(generation) => generation,
+            // Queued behind a running read, or coalesced into it: the
+            // running completion pastes for this action as claimed.
+            Claim::Queued(_) | Claim::Blocked => return,
+        }
     };
-    let Some(generation) = generation else { return };
     wasm_bindgen_futures::spawn_local(async move {
         let outcome = read_system_clipboard().await;
         {
@@ -545,6 +669,20 @@ mod tests {
         egui::Event::Key { key: egui::Key::V, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND }
     }
 
+    /// Claim a paste read and return its generation (started or queued).
+    fn claim_gen(state: &SharedClipboard) -> u64 {
+        match lock(state).claim_read() {
+            Claim::Started(generation) | Claim::Queued(generation) => generation,
+            Claim::Blocked => panic!("claim must not be blocked here"),
+        }
+    }
+
+    /// One counted Ctrl+V press, claimed as that keydown's read.
+    fn claim_keydown(state: &SharedClipboard) -> u64 {
+        note_keydowns(state, 1);
+        claim_gen(state)
+    }
+
     #[test]
     fn transparent_png_decodes_with_dimensions_and_alpha() {
         let (w, h, px) = decode_clipboard_image("image/png", PNG_2X2).expect("a PNG copied from another app decodes");
@@ -579,12 +717,12 @@ mod tests {
         assert_eq!(reads.load(Ordering::Relaxed), 1, "an untriggered paste starts one browser read");
         // The injected tap pastes once: draining again injects nothing more.
         let mut events = vec![egui::Event::Text("x".into())];
-        drain_paste_events(&state, &mut events, false);
+        drain_paste_events(&state, &mut events, false, None);
         assert_eq!(events.len(), 3, "one press, one release, then the frame's own event");
         assert_eq!(get_image(&state, &start).expect("the triggered tap serves the capture"), Some((1, 1, vec![9, 8, 7, 255])));
         assert_eq!(reads.load(Ordering::Relaxed), 1, "the triggered paste needs no browser read");
         let mut again = Vec::new();
-        drain_paste_events(&state, &mut again, false);
+        drain_paste_events(&state, &mut again, false, None);
         assert!(again.is_empty(), "a completed capture triggers exactly one paste");
         // A later text-only paste on the canvas makes the capture empty, and
         // only once: the next menu paste tries a real read instead.
@@ -600,12 +738,12 @@ mod tests {
         let state = ClipboardState::new_shared();
         lock(&state).on_paste_event(Some("image/png"), Some("words".into()));
         let mut events = vec![command_v(true), egui::Event::Paste("words".into()), command_v(false), egui::Event::Text("x".into())];
-        drain_paste_events(&state, &mut events, false);
+        drain_paste_events(&state, &mut events, false, None);
         assert_eq!(events, [egui::Event::Text("x".into())], "canvas paste keys stand down for the capture");
         // In a text field the text of the same clipboard still arrives.
         lock(&state).on_paste_event(Some("image/png"), Some("words".into()));
         let mut events = vec![command_v(true), egui::Event::Paste("words".into()), command_v(false)];
-        drain_paste_events(&state, &mut events, true);
+        drain_paste_events(&state, &mut events, true, None);
         assert_eq!(events, [egui::Event::Paste("words".into())], "a focused field keeps its text paste");
     }
 
@@ -615,7 +753,7 @@ mod tests {
         // starts for the gesture, then the capture joins it. Both
         // completions land, but only the first triggers a paste.
         let state = ClipboardState::new_shared();
-        let read_gen = lock(&state).claim_read().expect("menu/keydown read claimed");
+        let read_gen = claim_keydown(&state);
         let capture_gen = lock(&state).on_paste_event(Some("image/png"), None).expect("capture joins the read");
         assert_eq!(capture_gen, read_gen, "the capture adopts the in-flight gesture");
         lock(&state).complete_image(read_gen, (1, 1, vec![1, 1, 1, 255]), None);
@@ -625,45 +763,261 @@ mod tests {
             assert!(state.trigger_paste, "the first completion triggers the gesture's one paste");
         }
         let mut events = Vec::new();
-        drain_paste_events(&state, &mut events, false);
+        drain_paste_events(&state, &mut events, false, None);
         assert_eq!(events.len(), 2, "one press, one release");
         assert_eq!(get_image(&state, &|| {}), Ok(Some((1, 1, vec![2, 2, 2, 255]))), "the cache holds the later completion");
         let mut again = Vec::new();
-        drain_paste_events(&state, &mut again, false);
+        drain_paste_events(&state, &mut again, false, None);
         assert!(again.is_empty(), "the raced completion does not paste a second time");
     }
 
     #[test]
-    fn identical_image_racing_under_a_new_generation_pastes_once() {
-        // Firefox can finish the live read before its paste event is
-        // captured, so the capture lands under a new generation. The
-        // identical image must not paste twice for one keypress, but a
-        // deliberate re-paste after the window does.
+    fn repeated_identical_keyboard_pastes_each_insert() {
+        // F01: one keypress, two completions (Firefox: the live read lands
+        // before its paste event) must insert once; the next deliberate
+        // Ctrl+V of the identical image must insert again.
         let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
         let image: ClipboardImage = (2, 1, vec![10, 20, 30, 255, 40, 50, 60, 255]);
-        let read_gen = lock(&state).claim_read().expect("read claimed");
-        lock(&state).complete_image(read_gen, image.clone(), None);
+        let first = claim_keydown(&state);
+        lock(&state).complete_image(first, image.clone(), None);
         let mut events = Vec::new();
-        drain_paste_events(&state, &mut events, false);
-        assert_eq!(events.len(), 2, "the read completion pastes once");
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 2, "the first Ctrl+V inserts once");
         assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())));
 
-        let capture_gen = lock(&state).on_paste_event(Some("image/png"), None).expect("late capture");
-        assert_ne!(capture_gen, read_gen);
-        lock(&state).complete_image(capture_gen, image.clone(), None);
+        let late = lock(&state).on_paste_event(Some("image/png"), None).expect("the gesture's own paste event");
+        lock(&state).complete_image(late, image.clone(), None);
         let mut events = Vec::new();
-        drain_paste_events(&state, &mut events, false);
-        assert!(events.is_empty(), "the raced duplicate does not paste again");
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert!(events.is_empty(), "the same gesture's late event must not insert again");
 
-        for _ in 0..DUPLICATE_WINDOW_FRAMES + 5 {
-            let mut tick = Vec::new();
-            drain_paste_events(&state, &mut tick, false);
-        }
-        let again_gen = lock(&state).claim_read().expect("later read claimed");
-        lock(&state).complete_image(again_gen, image, None);
+        let second = claim_keydown(&state);
+        lock(&state).complete_image(second, image.clone(), None);
         let mut events = Vec::new();
-        drain_paste_events(&state, &mut events, false);
-        assert_eq!(events.len(), 2, "a deliberate re-paste after the window pastes");
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 2, "a deliberate second Ctrl+V of the same image inserts again");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image)));
+    }
+
+    #[test]
+    fn repeated_identical_menu_pastes_each_insert() {
+        // F01: two Edit > Paste actions on identical contents insert twice.
+        let state = ClipboardState::new_shared();
+        let image: ClipboardImage = (1, 1, vec![7, 7, 7, 255]);
+        for action in 1..=2 {
+            let generation = claim_gen(&state);
+            lock(&state).complete_image(generation, image.clone(), None);
+            let mut events = Vec::new();
+            drain_paste_events(&state, &mut events, false, None);
+            assert_eq!(events.len(), 2, "menu paste {action} inserts");
+            assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())));
+        }
+    }
+
+    #[test]
+    fn text_capture_superseding_a_read_unblocks_the_next_paste() {
+        // F02: a text-only capture supersedes an in-flight image read. The
+        // stale completion must not leave later reads blocked forever.
+        let state = ClipboardState::new_shared();
+        let stale = claim_keydown(&state);
+        lock(&state).on_paste_event(None, Some("words".into()));
+        lock(&state).complete_image(stale, (1, 1, vec![1, 1, 1, 255]), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, None);
+        assert!(events.is_empty(), "a superseded read never pastes");
+
+        let generation = claim_keydown(&state);
+        lock(&state).complete_image(generation, (1, 1, vec![2, 2, 2, 255]), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, None);
+        assert_eq!(events.len(), 2, "the next valid image paste inserts");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some((1, 1, vec![2, 2, 2, 255]))));
+    }
+
+    #[test]
+    fn second_keydown_queued_behind_a_running_read_inserts_twice() {
+        // F01: two Ctrl+V actions before the first read lands are two
+        // gestures; each completion path pastes once, never three times.
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let image: ClipboardImage = (1, 1, vec![3, 3, 3, 255]);
+        let first = claim_keydown(&state);
+        let second = claim_keydown(&state);
+        assert_eq!(first, second, "the second keydown queues behind the running read");
+
+        lock(&state).complete_image(first, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 2, "the read completion pastes for the first keydown");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())));
+
+        let event_one = lock(&state).on_paste_event(Some("image/png"), None).expect("first event joins");
+        lock(&state).complete_image(event_one, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 2, "the first event pastes for the second keydown");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())));
+
+        let event_two = lock(&state).on_paste_event(Some("image/png"), None).expect("second event joins");
+        lock(&state).complete_image(event_two, image, None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert!(events.is_empty(), "no third insertion for two gestures");
+    }
+
+    #[test]
+    fn keyboard_then_menu_paste_of_the_same_image_insert_twice() {
+        // F01: a Ctrl+V followed by Edit > Paste on identical contents.
+        let state = ClipboardState::new_shared();
+        let image: ClipboardImage = (1, 1, vec![4, 4, 4, 255]);
+        let keydown_gen = claim_keydown(&state);
+        lock(&state).complete_image(keydown_gen, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, None);
+        assert_eq!(events.len(), 2, "the keyboard paste inserts");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())));
+
+        let menu_gen = claim_gen(&state);
+        assert_ne!(menu_gen, keydown_gen);
+        lock(&state).complete_image(menu_gen, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, None);
+        assert_eq!(events.len(), 2, "the menu paste inserts again");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image)));
+    }
+
+    #[test]
+    fn undo_then_immediate_repaste_inserts() {
+        // F01: undoing a paste and immediately pasting the identical image
+        // again must insert, not be treated as a duplicate of the undone one.
+        let state = ClipboardState::new_shared();
+        let mut app = app_with_clipboard(state.clone());
+        app.run("file.new", serde_json::json!({ "width": 32, "height": 24 })).expect("new document");
+        let before = layers(&app);
+        let image = decode_clipboard_image("image/png", PNG_2X2).expect("decode");
+        for attempt in 1..=2 {
+            let generation = claim_keydown(&state);
+            lock(&state).complete_image(generation, image.clone(), None);
+            drain_paste_events(&state, &mut Vec::new(), false, None);
+            let ctx = app.ctx().clone();
+            photocraft_ui_egui::menus::invoke(&mut app, &ctx, "edit.paste", serde_json::json!({})).expect("paste runs");
+            assert_eq!(layers(&app), before + 1, "paste attempt {attempt} inserts one layer");
+            if attempt == 1 {
+                app.run("edit.undo", serde_json::json!({})).expect("undo the paste");
+                assert_eq!(layers(&app), before, "undo removes the pasted layer");
+            }
+        }
+    }
+
+    #[test]
+    fn completion_for_another_document_never_pastes() {
+        // F03: the document switched while the read was pending; the tap
+        // must not land in the newly active document.
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let generation = claim_keydown(&state);
+        lock(&state).complete_image(generation, (1, 1, vec![5, 5, 5, 255]), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(2)));
+        assert!(events.is_empty(), "no tap for the switched-to document");
+        assert_eq!(get_image(&state, &|| {}), Err(NOT_READY_MESSAGE.to_string()), "the stale cache is not served");
+        // Switching back does not resurrect the dropped gesture either.
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn completion_after_document_close_never_pastes() {
+        // F03: the originating document closed while the read was pending.
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
+        lock(&state).complete_image(generation, (1, 1, vec![6, 6, 6, 255]), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, None);
+        assert!(events.is_empty(), "no tap when the originating document is gone");
+    }
+
+    #[test]
+    fn completion_landing_in_a_text_field_does_not_inject_an_image_paste() {
+        // F03: focus moved into a text field while the read was pending.
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let generation = lock(&state).on_paste_event(Some("image/png"), Some("words".into())).expect("capture");
+        lock(&state).complete_image(generation, (1, 1, vec![7, 7, 7, 255]), Some("words".into()));
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, true, Some(DocId(1)));
+        assert!(events.is_empty(), "no image tap injected into the text field");
+        assert_eq!(get_text(&state).expect("text reads"), Some("words".to_string()), "the field keeps its own text paste");
+    }
+
+    #[test]
+    fn document_less_probe_read_never_steals_a_real_paste() {
+        // File > New's clipboard-size probe claims a read with no document
+        // open. A later Ctrl+V in a real document must insert exactly once
+        // for the probe's generation and its own, never twice.
+        let state = ClipboardState::new_shared();
+        let image: ClipboardImage = (1, 1, vec![9, 9, 9, 255]);
+        let probe = claim_gen(&state);
+
+        set_active_doc(&state, Some(DocId(1)));
+        // The keydown claim supersedes the probe flight.
+        let keydown = claim_keydown(&state);
+        assert_ne!(keydown, probe, "the keydown starts its own generation");
+        lock(&state).complete_image(probe, image.clone(), None);
+        lock(&state).complete_image(keydown, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 2, "exactly one insertion for the Ctrl+V");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())));
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert!(events.is_empty(), "the probe completion inserted nothing");
+
+        // And a paste event arriving while only the probe is in flight is
+        // its own gesture, not a second action joined to the probe.
+        let state = ClipboardState::new_shared();
+        let probe = claim_gen(&state);
+        set_active_doc(&state, Some(DocId(1)));
+        let event_gen = lock(&state).on_paste_event(Some("image/png"), None).expect("event gesture");
+        assert_ne!(event_gen, probe, "the event supersedes the probe");
+        lock(&state).complete_image(probe, image.clone(), None);
+        lock(&state).complete_image(event_gen, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 2, "exactly one insertion for the event");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image)));
+    }
+
+    #[test]
+    fn probe_completion_armed_on_the_home_screen_never_serves_into_a_document() {
+        // The File > New clipboard-size probe completes while no document
+        // is open: its tap arms serve_once for the dialog's own import.
+        // Creating a document must disarm it, so the first real Ctrl+V
+        // inserts exactly once (its own gesture), not the armed probe
+        // image plus its own.
+        let state = ClipboardState::new_shared();
+        let image: ClipboardImage = (1, 1, vec![8, 8, 8, 255]);
+        let probe = claim_gen(&state);
+        lock(&state).complete_image(probe, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, None);
+        assert_eq!(events.len(), 2, "the probe tap arms the dialog import on the home screen");
+
+        set_active_doc(&state, Some(DocId(1)));
+        assert_eq!(get_image(&state, &|| {}), Err(NOT_READY_MESSAGE.to_string()), "the armed probe image is not served into the document");
+
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("the real Ctrl+V event");
+        lock(&state).complete_image(generation, image.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 2, "the Ctrl+V inserts exactly once");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image)));
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert!(events.is_empty(), "no second insertion from the probe");
     }
 
     #[test]
@@ -675,8 +1029,9 @@ mod tests {
         lock(&state).complete_failure(generation, DENIED_MESSAGE.to_string());
         assert_eq!(take_status(&state), Some((DENIED_MESSAGE.to_string(), true)));
         // A menu read is claimed once; a second claim while it runs is refused.
-        let claimed = lock(&state).claim_read().expect("the first menu read is claimed");
-        assert_eq!(lock(&state).claim_read(), None);
+        set_active_doc(&state, Some(DocId(1)));
+        let claimed = claim_gen(&state);
+        assert_eq!(lock(&state).claim_read(), Claim::Blocked);
         lock(&state).complete_read_without_image(claimed, Some("words".into()), (EMPTY_MESSAGE.to_string(), false));
         assert_eq!(take_status(&state), Some((EMPTY_MESSAGE.to_string(), false)));
         assert_eq!(get_text(&state).expect("the read text is kept"), Some("words".to_string()));
@@ -710,7 +1065,7 @@ mod tests {
         let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
         lock(&state).complete_image(generation, decode_clipboard_image("image/png", PNG_2X2).expect("decode"), None);
         // The shell's tap for this capture: it alone serves the decoded image.
-        drain_paste_events(&state, &mut Vec::new(), false);
+        drain_paste_events(&state, &mut Vec::new(), false, None);
         let mut app = app_with_clipboard(state);
         app.run("file.new", serde_json::json!({ "width": 32, "height": 24 })).expect("new document");
         let before = layers(&app);

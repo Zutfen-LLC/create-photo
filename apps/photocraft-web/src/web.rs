@@ -512,8 +512,20 @@ impl WebShell {
 impl eframe::App for WebShell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // A captured browser paste owns this frame's paste keys (see `web_clipboard`).
+        // Stamp the frame's document and count paste keydowns first: claims
+        // made during this frame take their originating document and their
+        // keydown-vs-menu attribution from these, and a completion landing
+        // after a document switch is dropped at drain time.
+        let current_doc = self.app.session.active().map(|st| st.doc.id);
+        crate::web_clipboard::set_active_doc(&self.clipboard, current_doc);
+        let keydowns = raw_input
+            .events
+            .iter()
+            .filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command))
+            .count() as u64;
+        crate::web_clipboard::note_keydowns(&self.clipboard, keydowns);
         let typing = ctx.text_edit_focused() || self.app.ui.text_edit.is_some();
-        crate::web_clipboard::drain_paste_events(&self.clipboard, &mut raw_input.events, typing);
+        crate::web_clipboard::drain_paste_events(&self.clipboard, &mut raw_input.events, typing, current_doc);
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
