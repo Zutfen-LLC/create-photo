@@ -122,7 +122,7 @@ fn stem_of(typed: &str) -> &str {
     match typed.rsplit_once('.') {
         Some((head, tail)) if is_format_extension(tail) => head,
         // ".psd": no dot-separated stem, so nothing to keep.
-        Some((head, _)) if head.is_empty() => "",
+        Some(("", _)) => "",
         None => typed,
         // "shirt.v2": not a format extension, so the dots belong to the stem.
         Some(_) => typed,

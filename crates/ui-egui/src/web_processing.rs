@@ -386,7 +386,6 @@ mod tests {
     /// `n` frame steps, refreshing the input hook between passes as eframe's
     /// raw input hook does.
     fn steps(h: &mut egui_kittest::Harness<'static, Box<PhotocraftApp>>, n: usize) {
-        use crate::app::framework::BuildApp;
         for _ in 0..n {
             h.step();
             let ctx = h.ctx.clone();
