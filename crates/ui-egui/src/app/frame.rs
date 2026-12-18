@@ -218,6 +218,11 @@ impl PhotocraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_files(frame);
         self.poll_file_dialog();
+        // The deferred-work notice, drawn last so the pass that queues work — a file
+        // dialog's reply, a dialog's answer, the inbox's drops — also paints it: the
+        // browser composites this pass before the next one's logic runs the work
+        // (`web_processing`).
+        crate::web_processing::overlay(self, ui);
         // Issue any due `ui.screenshot` now that this pass's state is settled: a queued request
         // that has waited its passes and animation delay captures exactly this frame.
         #[cfg(not(target_arch = "wasm32"))]
@@ -308,9 +313,6 @@ impl PhotocraftApp {
         // The Keyboard Shortcuts dialog draws while its session is open.
         prefs_ui::show_shortcuts(self, ui);
         crate::dialogs::run(self, ui);
-        // The deferred-work notice over everything: what the browser shows while
-        // the frame after the one that queued the work runs it (`web_processing`).
-        crate::web_processing::overlay(self, ui);
         canvas::extra_windows(self, ui);
         crate::layer_transfer::finish(self, &ctx);
         screen_picker::show(self, ui);
