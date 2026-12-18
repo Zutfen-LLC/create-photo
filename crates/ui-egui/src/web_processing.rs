@@ -351,6 +351,139 @@ mod tests {
         run_pass(&mut app, Default::default());
     }
 
+    /// The real frame (`logic_frame` + `ui_frame`, the runtime's input hook
+    /// between passes), warmed up and holding `app`: the shortcut path is the
+    /// production one — fired commands are recorded before the pass and
+    /// dispatched after [`tick`] in the next frame's logic. Each returned
+    /// harness step also refreshes the input hook, as eframe's does.
+    fn frames(app: Box<PhotocraftApp>) -> egui_kittest::Harness<'static, Box<PhotocraftApp>> {
+        use crate::app::framework::BuildApp;
+        let ctx = app.ctx().clone();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_context(ctx).build_app(
+            |ui, app: &mut PhotocraftApp| {
+                let mut frame = eframe::Frame::_new_kittest();
+                app.logic_frame(ui.ctx(), &mut frame);
+                app.ui_frame(ui, &mut frame);
+            },
+            app,
+        );
+        steps(&mut h, 8);
+        h
+    }
+
+    /// `n` frame steps, refreshing the input hook between passes as eframe's
+    /// raw input hook does.
+    fn steps(h: &mut egui_kittest::Harness<'static, Box<PhotocraftApp>>, n: usize) {
+        use crate::app::framework::BuildApp;
+        for _ in 0..n {
+            h.step();
+            let ctx = h.ctx.clone();
+            h.state_mut().framework_before_input(&ctx);
+        }
+    }
+
+    /// A control: with no work queued the same input reaches the save — the
+    /// driver itself is live, so the drop test proves the dropping, not a dead
+    /// driver.
+    #[test]
+    fn ctrl_s_saves_when_no_work_is_queued() {
+        let (mut app, written) = app();
+        app.run("file.new", json!({ "width": 64, "height": 48, "name": "Untitled-1" })).unwrap();
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.save_as(Some("direct.psd".into())).unwrap();
+        assert_eq!(*written.borrow(), ["direct.psd"], "the naming save wrote");
+        *written.borrow_mut() = Vec::new();
+        let mut h = frames(app);
+        for event in ctrl_s() {
+            h.event(event);
+        }
+        steps(&mut h, 2);
+        assert_eq!(*written.borrow(), ["direct.psd"], "Ctrl+S saved again with nothing queued");
+    }
+
+    /// The Ctrl+S shortcut's events.
+    fn ctrl_s() -> Vec<egui::Event> {
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }),
+            egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: Some(egui::Key::S),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE },
+            },
+        ]
+    }
+
+    /// Input arriving during the notice-settle period starts nothing: with a
+    /// backlog of large saves queued, a Ctrl+S must not queue a second save or
+    /// write again while the notice is up (#43/#45 round 2). A ten-item
+    /// backlog keeps the queue busy across the event frames whatever the
+    /// runner's frame pacing.
+    #[test]
+    fn ctrl_s_during_the_settle_wait_starts_no_second_save() {
+        let (mut app, written) = app();
+        app.run("file.new", json!({ "width": 64, "height": 48, "name": "Untitled-1" })).unwrap();
+        app.run("layer.new.layer", json!({})).unwrap();
+        app.save_as(Some("direct.psd".into())).unwrap();
+        *written.borrow_mut() = Vec::new();
+        let mut h = frames(app);
+        // Queue a backlog of large saves now: the notice is up across the
+        // event frames and nothing may start from the keys while it is.
+        let doc = h.state().session.active().unwrap().doc.id;
+        for n in 0..10 {
+            h.state_mut().queue_deferred_save(doc, format!("deferred-{n}.psd"), &Default::default(), false, 64 * 1024 * 1024);
+        }
+        assert!(h.state().saving(), "the large saves are queued");
+        for event in ctrl_s() {
+            h.event(event);
+        }
+        steps(&mut h, 2);
+        assert!(!written.borrow().contains(&"direct.psd".to_owned()), "Ctrl+S started a second save during the notice: {:?}", *written.borrow());
+        assert!(!queued(h.state()).is_empty(), "the backlog spans the event frames");
+        // The backlog itself still drains once the settles are up.
+        for _ in 0..60 {
+            std::thread::sleep(NOTICE_SETTLE);
+            steps(&mut h, 2);
+            if queued(h.state()).is_empty() {
+                break;
+            }
+        }
+        assert!(queued(h.state()).is_empty(), "the backlog drains");
+        assert_eq!(written.borrow().iter().filter(|p| p.starts_with("deferred-")).count(), 10, "every deferred save ran: {:?}", *written.borrow());
+        assert!(!written.borrow().contains(&"direct.psd".to_owned()), "Ctrl+S never started a second save: {:?}", *written.borrow());
+    }
+
+    /// A tool letter during the notice must not edit the document under it:
+    /// the same event that a saved-again Ctrl+S is (correctly) refused for,
+    /// reaches the tool switch while the notice is up (#43/#45 round 2).
+    #[test]
+    fn a_tool_letter_during_the_notice_switches_no_tool() {
+        let (mut app, _written) = app();
+        app.run("file.new", json!({ "width": 64, "height": 48, "name": "Untitled-1" })).unwrap();
+        app.run("layer.new.layer", json!({})).unwrap();
+        let mut h = frames(app);
+        let doc = h.state().session.active().unwrap().doc.id;
+        for n in 0..10 {
+            h.state_mut().queue_deferred_save(doc, format!("deferred-{n}.psd"), &Default::default(), false, 64 * 1024 * 1024);
+        }
+        let tool_before = h.state().ui.tool;
+        assert_ne!(tool_before, crate::state::Tool::Brush, "the test needs a tool the B key would change away from");
+        h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        steps(&mut h, 2);
+        assert_eq!(h.state().ui.tool, tool_before, "no tool switch while the notice is up");
+        // The backlog still drains and the B key is simply gone with it.
+        for _ in 0..60 {
+            std::thread::sleep(NOTICE_SETTLE);
+            steps(&mut h, 2);
+            if queued(h.state()).is_empty() {
+                break;
+            }
+        }
+        assert!(queued(h.state()).is_empty(), "the backlog drains");
+        assert_eq!(h.state().ui.tool, tool_before, "the dropped letter is not delivered after the notice either");
+    }
+
     /// The notice's own frame, as a user sees it: the title, the file line, the bar and the
     /// local-only note are in the pass's accessibility tree (`ui.screenshot`-equivalent
     /// evidence, per the accessibility standard), and no cancel is offered.

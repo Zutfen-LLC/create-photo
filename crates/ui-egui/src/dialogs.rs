@@ -1024,6 +1024,8 @@ mod dialogs_download_name_tests;
 #[cfg(test)]
 mod dialogs_downloaded_tests;
 #[cfg(test)]
+mod dialogs_quick_export_download_tests;
+#[cfg(test)]
 mod dialogs_smart_contents_save_tests;
 pub mod discard_ui;
 pub mod disk_change_prompt;

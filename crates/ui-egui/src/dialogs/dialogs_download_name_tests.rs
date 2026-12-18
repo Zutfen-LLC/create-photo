@@ -67,6 +67,10 @@ fn a_typed_name_confirms_and_the_extension_normalizes_once() {
         ("My image.PSD", "My image.psd"),
         ("My image.png", "My image.psd"),
         ("my.image.psd", "my.image.psd"),
+        // A dotted stem that is not a format extension keeps its dots (#43/#45 round 2):
+        // `shirt.v2` must not lose its version to the save's extension.
+        ("shirt.v2", "shirt.v2.psd"),
+        ("shirt.v2.psd", "shirt.v2.psd"),
         ("  spaced  ", "spaced.psd"),
         ("作品", "作品.psd"),
     ] {
@@ -89,6 +93,13 @@ fn normalization_and_invalid_names_as_pure_functions() {
     assert_eq!(normalized_download_name("photo.PSD", "psd"), "photo.psd");
     assert_eq!(normalized_download_name("photo.jpg", "psd"), "photo.psd");
     assert_eq!(normalized_download_name("my.photo.psd", "psd"), "my.photo.psd");
+    // Dotted stems a format extension does not own stay in the name (#43/#45 round 2).
+    assert_eq!(normalized_download_name("shirt", "psd"), "shirt.psd");
+    assert_eq!(normalized_download_name("shirt.v2", "psd"), "shirt.v2.psd");
+    assert_eq!(normalized_download_name("shirt.v2.psd", "psd"), "shirt.v2.psd");
+    assert_eq!(normalized_download_name("shirt.png.v2", "psd"), "shirt.png.v2.psd");
+    // A leading-dot name with no stem stays invalid, whatever its tail.
+    assert!(invalid_download_name(".v2").is_some());
     assert_eq!(normalized_download_name(" photo ", "psd"), "photo.psd");
     assert_eq!(normalized_download_name("photo", ""), "photo");
     assert!(invalid_download_name("").is_some());
