@@ -67,9 +67,9 @@ pub(crate) mod params {
 
     use super::{
         PhotocraftApp, alerts, brush_preset_dialog, canvas_input, channel_options_ui, color_picker_ui, color_table_ui, contact_sheet_ui, count_group_name_ui,
-        duplicate_layer_ui, equalize_ui, file_forms, fill_script_ui, fill_ui, filter_dialog, history_options_ui, image_processor_ui, layer_from_background_ui,
-        lens_batch_sources, lens_batch_ui, merge_channels_ui, new_group_ui, new_layer_ui, paragraph_text_size, raw_options_ui, rename_layers_ui,
-        smart_filter_dialog, snapshot_dialog, stack_dialog, stroke_ui,
+        download_name_ui, duplicate_layer_ui, equalize_ui, file_forms, fill_script_ui, fill_ui, filter_dialog, history_options_ui, image_processor_ui,
+        layer_from_background_ui, lens_batch_sources, lens_batch_ui, merge_channels_ui, new_group_ui, new_layer_ui, paragraph_text_size, raw_options_ui,
+        rename_layers_ui, smart_filter_dialog, snapshot_dialog, stack_dialog, stroke_ui,
     };
     use crate::canvas::document_display::CanvasHost;
 
@@ -139,6 +139,13 @@ pub(crate) mod params {
         },
         ParamFamily::new(new_layer_ui::owns, new_layer_ui::run),
         ParamFamily { cancel: Some(layer_from_background_ui::cancel), ..ParamFamily::new(layer_from_background_ui::owns, layer_from_background_ui::run) },
+        // The web build's download-name form: an invalid or empty name holds OK, and Cancel
+        // drops the parked save without encoding anything.
+        ParamFamily {
+            check: Some(download_name_ui::check),
+            cancel: Some(download_name_ui::cancel),
+            ..ParamFamily::new(download_name_ui::owns, download_name_ui::run)
+        },
         ParamFamily::new(new_group_ui::owns, new_group_ui::run),
         ParamFamily { check: Some(count_group_name_ui::check), ..ParamFamily::new(count_group_name_ui::owns, count_group_name_ui::run) },
         ParamFamily {
@@ -586,6 +593,7 @@ pub(crate) const PROMPTS: &[PromptRow] = &[
     crate::analysis::note_alerts::answer,
     crate::analysis::no_data_points_answer,
     crate::analysis::dialogs::existing_marker_answer,
+    downloaded_ui::answer,
     delete_group_alert::answer,
     delete_layer_prompt::answer,
     mask_trash_prompt::answer,
@@ -1011,9 +1019,17 @@ mod define_pattern_dialog_tests;
 mod define_pattern_empty_name_tests;
 pub mod delete_group_alert;
 pub mod delete_layer_prompt;
+#[cfg(test)]
+mod dialogs_download_name_tests;
+#[cfg(test)]
+mod dialogs_downloaded_tests;
+#[cfg(test)]
+mod dialogs_smart_contents_save_tests;
 pub mod discard_ui;
 pub mod disk_change_prompt;
 pub mod distort_ui;
+pub mod download_name_ui;
+pub mod downloaded_ui;
 #[cfg(test)]
 mod droplet_ok_validation_tests;
 #[cfg(test)]

@@ -327,8 +327,10 @@ pub(crate) fn transform_finished(app: &mut PhotocraftApp, ctx: &egui::Context, j
 /// save; TIFF Options calls this after the write, and `jobs_ui` when a background save ends.
 /// Copies and failed writes leave the doc dirty; so does any write when it is unconfirmed.
 pub(crate) fn saved_document(app: &mut PhotocraftApp, ctx: &egui::Context, doc: DocId) {
-    // Still the prompt that asked (quitting may have replaced it meanwhile).
+    // Still the prompt that asked (quitting may have replaced it meanwhile). A save the web
+    // build deferred is still to run: its completion calls this again once it has.
     if !app.save_options_open()
+        && !crate::web_processing::saving_for(app, doc)
         && app.discard.as_ref().and_then(|p| p.docs.first()) == Some(&doc)
         && index_of(app, doc).is_some_and(|i| app.services.write_unconfirmed || !app.session.documents()[i].is_dirty())
     {
@@ -368,6 +370,12 @@ pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     close_stale_question(app, ctx);
+    // The downloaded-copy question about the front document (the web build's unconfirmed
+    // download): while it is open and still valid it stands in for the plain one, and its
+    // answers arrive through the prompts pump (`downloaded_ui::answer`).
+    if crate::dialogs::downloaded_ui::holds(app, ctx, app.discard.as_ref().and_then(|p| p.docs.first().copied())) {
+        return;
+    }
     let Some(p) = &app.discard else { return };
     let Some(&doc) = p.docs.first() else { return };
     let scope = scope_of(&p.id);
@@ -426,6 +434,15 @@ pub(crate) fn take(app: &mut PhotocraftApp, ctx: &egui::Context) {
         return;
     }
     if !app.framework.dialogs.is_open::<HostedUnsavedChangesDialog>() {
+        // The downloaded-copy question replaces the plain wording while the document is
+        // unchanged since its download (retried each pass if another prompt holds the slot).
+        if !matches!(scope, CloseScope::Revert) && crate::dialogs::downloaded_ui::qualifies(app, doc) {
+            crate::dialogs::downloaded_ui::ask(app, doc, &name, matches!(scope, CloseScope::Quit));
+            if let Some(p) = app.discard.as_mut() {
+                p.asked = Some(doc);
+            }
+            return;
+        }
         let remaining = app.discard.as_ref().map_or(1, |p| p.docs.len());
         // Apply to All is offered only while several documents are left, and never for a revert:
         // the dialog decides from `remaining` and the scope.
@@ -489,6 +506,28 @@ fn apply(app: &mut PhotocraftApp, ctx: &egui::Context, doc: DocId, answer: Answe
         }
     }
     Ok(())
+}
+
+/// How the downloaded-copy question's answers (`downloaded_ui`) map onto this prompt's.
+#[derive(Clone, Copy)]
+pub(crate) enum DownloadAnswer {
+    /// Download the document again (the prompt's Save).
+    DownloadAgain,
+    /// Close it without downloading again (the prompt's Don't Save).
+    Close,
+    /// Keep it open (the prompt's Cancel).
+    Cancel,
+}
+
+/// Acts on the downloaded-copy question's answer about `doc`: the question only rewords the
+/// unsaved-changes one, so its answers run the same machinery.
+pub(crate) fn apply_download_answer(app: &mut PhotocraftApp, ctx: &egui::Context, doc: DocId, answer: DownloadAnswer) -> photocraft_engine::Result<()> {
+    let mapped = match answer {
+        DownloadAnswer::DownloadAgain => Answer::Save,
+        DownloadAnswer::Close => Answer::Discard,
+        DownloadAnswer::Cancel => Answer::Cancel,
+    };
+    apply(app, ctx, doc, mapped, false)
 }
 
 /// Save writes the document back over its own file, as File › Save does, so automation (a

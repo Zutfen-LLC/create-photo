@@ -133,9 +133,11 @@ enum SaveKind {
 }
 
 impl PhotocraftApp {
-    /// Whether a file dialog is open (or about to be shown).
+    /// Whether a file dialog is open (or about to be shown), including the web
+    /// build's in-editor download-name form (`download_name_ui`), which stands
+    /// in for a save dialog.
     pub fn file_dialog_open(&self) -> bool {
-        self.file_dialog.is_some()
+        self.file_dialog.is_some() || crate::dialogs::download_name_ui::open(self)
     }
 
     /// Show a file dialog; `then` continues with the user's choice on a later frame (see the
@@ -389,6 +391,13 @@ impl PhotocraftApp {
             && craft::ui::runtime::windows::os_of(self.ctx()) == craft::host::target::Os::Mac
         {
             request = request.title(title);
+        }
+        // The web build's save dialog: ask for the download's name in the
+        // editor and park this continuation until it is confirmed, instead of
+        // answering the suggested name at once (`download_name_ui`).
+        if self.services.save_name_dialog {
+            let suggested = suggested.to_string_lossy().into_owned();
+            return crate::dialogs::download_name_ui::ask(self, &suggested, then);
         }
         self.ask_file(request, move |app, picked| {
             let Some(path) = path_strings(&picked).into_iter().next() else { return Err(UNEXPECTED.into()) };
@@ -644,10 +653,16 @@ impl PhotocraftApp {
     }
 
     /// Opens each picked file's contents as its own document, in name order (like
-    /// [`Self::open_paths`]), reporting each failure.
+    /// [`Self::open_paths`]), reporting each failure. A file big enough to open
+    /// under the web build's processing notice is queued for the next frame
+    /// ([`web_processing`]) instead of blocking this one.
     fn open_contents(&mut self, mut files: Vec<(String, Vec<u8>)>) {
         files.sort_by(|a, b| crate::file_open::natural_cmp(&a.0, &b.0));
         for (name, bytes) in files {
+            if crate::web_processing::opens_deferred(bytes.len()) {
+                crate::web_processing::queue_open(self, name, bytes, None, None, None);
+                continue;
+            }
             if let Err(e) = self.open_bytes(&name, &bytes) {
                 self.open_failed(&name, &e);
             }
@@ -655,15 +670,18 @@ impl PhotocraftApp {
     }
 
     /// Run `next` on the result of the open dialog's action once it is answered; its result
-    /// replaces the action's. False when no dialog is open.
+    /// replaces the action's. False when no dialog is open. The web build's download-name form
+    /// answers the same way: `next` runs once its confirmed save has run.
     pub(crate) fn after_file_dialog(&mut self, next: impl FnOnce(&mut Self, Result<Value, String>) -> Result<Value, String> + 'static) -> bool {
-        let Some(p) = self.file_dialog.as_mut() else { return false };
-        let then = std::mem::replace(&mut p.then, Box::new(|_, _| Ok(Value::Null)));
-        p.then = Box::new(move |app, picked| {
-            let r = then(app, picked);
-            next(app, r)
-        });
-        true
+        if let Some(p) = self.file_dialog.as_mut() {
+            let then = std::mem::replace(&mut p.then, Box::new(|_, _| Ok(Value::Null)));
+            p.then = Box::new(move |app, picked| {
+                let r = then(app, picked);
+                next(app, r)
+            });
+            return true;
+        }
+        crate::dialogs::download_name_ui::after(self, next)
     }
 
     /// The document `id` becomes active again: an answer applies to the document it was asked

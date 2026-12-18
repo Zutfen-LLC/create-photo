@@ -594,6 +594,13 @@ fn close_after_saves(app: &mut PhotocraftApp, ctx: &egui::Context) {
     }
 }
 
+/// A deferred web save's completion calls this, as a background save's end does
+/// (`finish_save`): a window close held while the save ran repeats once it is
+/// done ([`close_after_saves`]).
+pub(crate) fn repeat_close_after_saves(app: &mut PhotocraftApp, ctx: &egui::Context) {
+    close_after_saves(app, ctx);
+}
+
 /// Per frame: apply finished jobs and react to them; keep frames coming while jobs run; Esc
 /// cancels the job in view.
 pub fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {

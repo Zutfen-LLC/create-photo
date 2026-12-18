@@ -72,6 +72,10 @@ impl PhotocraftApp {
             self.fps = self.fps * 0.9 + (1.0 / dt).min(240.0) * 0.1;
         }
         self.last_frame_time = now;
+        // Deferred web work first: it blocks the frame it runs in, so anything
+        // after it sees the state it produced, and its notice was painted by
+        // the frame that queued it (`web_processing`).
+        crate::web_processing::tick(self, ctx);
         self.sync_views();
         crate::brush_picker::note_recent(self);
         // A selection gone by any route puts the Selection Brush's bar back on Add (#16848).
@@ -131,6 +135,12 @@ impl PhotocraftApp {
         let arrived: Vec<(String, Vec<u8>)> =
             self.services.inbox.as_ref().map(|q| std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
         for (name, bytes) in arrived {
+            // A dropped file big enough to open under the web build's processing notice is
+            // queued for the next frame (`web_processing`), which paints the notice first.
+            if crate::web_processing::opens_deferred(bytes.len()) {
+                crate::web_processing::queue_open(self, name, bytes, None, None, None);
+                continue;
+            }
             if let Err(e) = self.open_bytes(&name, &bytes) {
                 self.open_failed(&name, &e);
             }
@@ -298,6 +308,9 @@ impl PhotocraftApp {
         // The Keyboard Shortcuts dialog draws while its session is open.
         prefs_ui::show_shortcuts(self, ui);
         crate::dialogs::run(self, ui);
+        // The deferred-work notice over everything: what the browser shows while
+        // the frame after the one that queued the work runs it (`web_processing`).
+        crate::web_processing::overlay(self, ui);
         canvas::extra_windows(self, ui);
         crate::layer_transfer::finish(self, &ctx);
         screen_picker::show(self, ui);
