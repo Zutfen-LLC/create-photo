@@ -80,15 +80,17 @@ pub(crate) struct WebWork {
     queue: Vec<Deferred>,
     /// Passes left whose input is dropped (see the module docs).
     settle: u8,
-    /// Frames left whose collected shortcuts are refused: the keys the
-    /// runtime fires while the notice owns the input — and keys delivered to
-    /// the pass right after the final item drained, whose press happened
-    /// under the notice — reach `framework_before_input` one frame after
-    /// they fired, by which time [`tick`] may have emptied the queue, so
-    /// queue occupancy alone cannot tell the collector whether the keys
-    /// belonged to the notice (#43/#45 round 3). [`tick`] re-arms this while
-    /// the notice owns the input; the collection call consumes the window.
-    notice_block_frames: u8,
+    /// Until when the collected shortcuts of notice-owned passes are
+    /// refused: the keys the runtime fires while the notice owns the input —
+    /// and keys the user pressed under the notice that the browser delivers
+    /// only after the final item drained (Firefox hands them over a frame
+    /// or two later than Chromium) — reach `framework_before_input` after
+    /// the queue has emptied, so queue occupancy alone cannot tell the
+    /// collector whether the keys belonged to the notice (#43/#45 round 3).
+    /// [`tick`] re-arms the deadline while the notice owns the input; a
+    /// wall-clock window is what bounds the browser's delivery lag, which
+    /// no frame count does.
+    notice_block_until: Option<web_time::Instant>,
 }
 
 /// Whether a file of `bytes` opens under the notice. Never on a non-web build,
@@ -110,14 +112,19 @@ pub(crate) fn busy(app: &PhotocraftApp) -> bool {
     !app.web_work.queue.is_empty()
 }
 
+/// How long, after the last pass the notice owned, the shortcuts its keys
+/// fired — and keys the browser delivered in the frames right after the
+/// block — are refused at the input collection. Bounded wall clock, not
+/// frames: the browser's delivery lag after a long block is its own (Firefox
+/// hands a notice-period key over a frame or two later than Chromium), and a
+/// press made this soon after the notice ended was aimed at the notice.
+const NOTICE_INPUT_BLOCK: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Whether this frame's input collection still refuses the shortcuts of
 /// notice-owned passes (#43/#45 round 3): the caller consumes the fired
-/// commands without replay and takes the window, which then counts down over
-/// the frames a notice-adjacent key's commands can still arrive in.
-pub(crate) fn take_notice_block_frame(app: &mut PhotocraftApp) -> bool {
-    let block = app.web_work.notice_block_frames > 0;
-    app.web_work.notice_block_frames = app.web_work.notice_block_frames.saturating_sub(1);
-    block
+/// commands without replay. Read, not taken — the deadline expires itself.
+pub(crate) fn notice_input_blocked(app: &PhotocraftApp) -> bool {
+    app.web_work.notice_block_until.is_some_and(|until| web_time::Instant::now() < until)
 }
 
 /// Queue an open of `bytes` under the notice; the work runs in the next frame's
@@ -229,13 +236,14 @@ pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: st
         notice_owned = true;
     }
     // Carry the suppression decision to the input collection: the keys the
-    // runtime fires while the notice owns the input — and keys delivered to
-    // the pass right after this one drained the final item — are collected
-    // one frame later, when queue occupancy can no longer refuse them
-    // (#43/#45 round 3). The window is re-armed while the notice owns the
-    // input and consumed (`take_notice_block_frame`) at the collection.
+    // runtime fires while the notice owns the input — and the keys the user
+    // pressed under the notice that the browser delivers only after this
+    // pass drained the final item — are collected after the queue has
+    // emptied, when queue occupancy can no longer refuse them
+    // (#43/#45 round 3). The deadline is re-armed while the notice owns the
+    // input and read (`notice_input_blocked`) at the collection.
     if notice_owned {
-        app.web_work.notice_block_frames = 3;
+        app.web_work.notice_block_until = Some(web_time::Instant::now() + NOTICE_INPUT_BLOCK);
     }
     let Some(work) = app.web_work.queue.first() else { return };
     // The notice is up across the whole queue: input any of these passes is
@@ -622,6 +630,10 @@ mod tests {
         h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
         steps(&mut h, 3);
         assert_eq!(h.state().ui.tool, tool_before, "the letter does not replay after the notice");
+        // The control stands for a press long after the notice: expire the
+        // suppression deadline at the deterministic seam (the production
+        // deadline is wall clock; no sleep).
+        h.state_mut().web_work.notice_block_until = Some(web_time::Instant::now() - std::time::Duration::from_secs(1));
         // Control: a fresh press after input has fully resumed still switches
         // (the tap shape, then the frames that take the key and run its command).
         h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
