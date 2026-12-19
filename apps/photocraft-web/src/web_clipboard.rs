@@ -136,10 +136,6 @@ pub(crate) struct ClipboardState {
     /// no press behind it to a paste of its own, so the release is withheld
     /// with its press, whichever frame it lands in.
     release_owed: bool,
-    /// The web build's processing notice owns input (the last frame said
-    /// so): paste events arriving now belong to no gesture the app will
-    /// act on and are ignored ([`ClipboardState::discard_gestures`]).
-    input_owned: bool,
 }
 
 /// The outcome of claiming a browser read for a paste action.
@@ -216,12 +212,14 @@ impl ClipboardState {
     }
 
     /// Record a DOM `paste` capture. Returns the generation an image read
-    /// started in this capture belongs to, when it holds an image. Under the
-    /// processing notice the event is ignored whole: no generation, no text.
+    /// started in this capture belongs to, when it holds an image. A capture
+    /// is tentative until the next raw-input hook: a hook that finds the
+    /// processing notice owning input discards it whole (its generation goes
+    /// stale, its text goes), while a ready hook keeps it. Deciding at the
+    /// hook, not at the listener, is what serves the first legitimate paste
+    /// that arrives after the notice-free frame painted but before the next
+    /// hook ran, when no between-frames signal yet knows the window is ready.
     fn on_paste_event(&mut self, image_mime: Option<&str>, text: Option<String>) -> Option<u64> {
-        if self.input_owned {
-            return None;
-        }
         self.text = text.filter(|t| !t.is_empty());
         match image_mime {
             Some(_) => {
@@ -621,15 +619,26 @@ pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui:
 /// owns input this frame (`PhotocraftApp::owns_input`).
 pub(crate) fn pre_input(state: &SharedClipboard, owned: bool, typing: bool, current_doc: Option<DocId>, events: &mut Vec<egui::Event>) {
     set_active_doc(state, current_doc);
-    {
+    if owned {
+        // The app drops this frame's events after this hook; the gestures
+        // under the notice go with them, completed or not. A command-V press
+        // dropped here never reaches the app, so its release owes the same
+        // withholding as a press the bridge withheld itself: pair this
+        // frame's presses and releases against any debt already owed, and
+        // carry what survives the discard. A tap that starts and ends under
+        // the notice owes nothing.
         let mut state = lock(state);
-        state.input_owned = owned;
-        if owned {
-            // The app drops this frame's events after this hook; the gestures
-            // under the notice go with them, completed or not.
-            state.discard_gestures();
-            return;
+        let mut release_owed = state.release_owed;
+        for event in events.iter() {
+            match event {
+                egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command => release_owed = true,
+                egui::Event::Key { key: egui::Key::V, pressed: false, .. } => release_owed = false,
+                _ => {}
+            }
         }
+        state.discard_gestures();
+        state.release_owed = release_owed;
+        return;
     }
     // Paste keydowns count only outside text fields: a field paste is
     // served by `clipboard_get_text` and never claims a read, so counting it
@@ -828,7 +837,8 @@ pub(crate) fn listen_paste(state: SharedClipboard, ctx: egui::Context) {
         let pasted = pasted_image(&event);
         let generation = lock(&state).on_paste_event(pasted.as_ref().map(|(mime, _)| mime.as_str()), text.clone());
         let Some((mime, blob)) = pasted else { return };
-        // No generation: the processing notice owns input, the paste is discarded undecoded.
+        // The capture is tentative until the next raw-input hook: an owned
+        // hook discards it stale there (see `on_paste_event`).
         let Some(generation) = generation else { return };
         let state = state.clone();
         let ctx = ctx.clone();
@@ -1020,6 +1030,86 @@ mod tests {
     }
 
     #[test]
+    fn release_of_a_press_discarded_under_the_notice_pastes_nothing_after_it() {
+        // The press lands in a frame the notice owns, so the app drops it
+        // unseen. The release comes after readiness, Ctrl still down: the
+        // app maps a V release with no press behind it to a paste, so the
+        // discarded gesture would paste once on a ready canvas.
+        let state = ClipboardState::new_shared();
+        let ctx = egui::Context::default();
+        let mut events = vec![command_v(true)];
+        pre_input(&state, true, false, None, &mut events);
+        events.clear();
+        let frame = through_app_keys(&state, &ctx, vec![command_v(false)]);
+        assert_eq!(command_v_presses(&frame), 0, "the release of a discarded press pastes nothing");
+        assert!(!frame.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, .. })), "the release is withheld with its press");
+        // The debt is spent: the next legitimate gesture still pastes once.
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(true)])), 0);
+        lock(&state).complete_image(generation, false, blue(), None);
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 1, "the next paste inserts once");
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(false)])), 0);
+    }
+
+    #[test]
+    fn withheld_release_survives_a_notice_that_starts_before_it_lands() {
+        // The capture withholds the press in a ready frame (its release is
+        // owed), then the notice starts before the release arrives. The
+        // release lands after readiness and must not paste; the pre-notice
+        // capture completes stale.
+        let state = ClipboardState::new_shared();
+        let ctx = egui::Context::default();
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(true)])), 0, "the press is withheld");
+        let mut events = Vec::new();
+        pre_input(&state, true, false, None, &mut events);
+        let frame = through_app_keys(&state, &ctx, vec![command_v(false)]);
+        assert_eq!(command_v_presses(&frame), 0, "the owed release pastes nothing after the notice");
+        assert!(!frame.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, .. })), "the release is withheld with its press");
+        lock(&state).complete_image(generation, false, red(), None);
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 0, "the pre-notice capture is stale");
+    }
+
+    #[test]
+    fn a_tap_discarded_under_the_notice_owes_no_release_withholding() {
+        // Press and release both land under the notice and drop together:
+        // nothing is owed, so the next legitimate gesture pastes once and
+        // its release is its own.
+        let state = ClipboardState::new_shared();
+        let ctx = egui::Context::default();
+        let mut events = vec![command_v(true), command_v(false)];
+        pre_input(&state, true, false, None, &mut events);
+        events.clear();
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 0, "a ready frame runs first");
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(true)])), 0);
+        lock(&state).complete_image(generation, false, blue(), None);
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 1, "the legitimate paste inserts once");
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(false)])), 0);
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(blue())));
+        assert!(!matches!(get_image(&state, &|| {}), Ok(Some(_))), "inserted exactly once");
+    }
+
+    #[test]
+    fn first_dom_paste_after_the_notice_free_frame_paints_is_served() {
+        // The notice-free frame has painted, so the window is ready, but no
+        // raw-input hook has run since: the bridge's owned flag still names
+        // the last (owned) frame. The first legitimate DOM paste arrives
+        // in that window and must be served, exactly once.
+        let state = ClipboardState::new_shared();
+        let ctx = egui::Context::default();
+        assert!(shell_frame(&state, true, Vec::new()).is_empty());
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("the legitimate paste is kept");
+        let frame_one = through_app_keys(&state, &ctx, vec![command_v(true)]);
+        assert_eq!(command_v_presses(&frame_one), 0, "the capture owns the press");
+        lock(&state).complete_image(generation, false, blue(), None);
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 1, "the paste inserts once");
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(false)])), 0);
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(blue())));
+        assert!(!matches!(get_image(&state, &|| {}), Ok(Some(_))), "inserted exactly once");
+    }
+
+    #[test]
     fn paste_completed_under_the_notice_never_serves_after_it() {
         // The gesture's DOM event and decode finish while the notice owns
         // input: its injected tap is dropped with the frame's events, so
@@ -1036,15 +1126,16 @@ mod tests {
 
     #[test]
     fn paste_event_arriving_under_the_notice_is_ignored() {
-        // The listener sees the DOM event while the notice is up (the flag
-        // was set by the last frame): it neither starts a decode nor keeps
-        // the payload or text.
+        // The listener sees the DOM event while the notice is up, between
+        // frames. The capture is tentative: the next owned hook discards it
+        // whole, so its completion serves nothing and its text is not kept.
         let state = ClipboardState::new_shared();
         shell_frame(&state, true, Vec::new());
-        assert_eq!(lock(&state).on_paste_event(Some("image/png"), Some("ignored".into())), None);
-        assert_eq!(lock(&state).on_paste_event(None, Some("ignored text".into())), None);
-        assert_eq!(get_text(&state), Ok(None), "no stale text payload");
+        let generation = lock(&state).on_paste_event(Some("image/png"), Some("ignored".into())).expect("tentative capture");
+        lock(&state).on_paste_event(None, Some("ignored text".into()));
         shell_frame(&state, true, Vec::new());
+        lock(&state).complete_image(generation, false, red(), Some("ignored".into()));
+        assert_eq!(get_text(&state), Ok(None), "no stale text payload");
         assert!(shell_frame(&state, false, Vec::new()).is_empty());
         assert_nothing_owed(&state);
         assert_eq!(get_image(&state, &|| {}), Err(NOT_READY_MESSAGE.to_string()));
