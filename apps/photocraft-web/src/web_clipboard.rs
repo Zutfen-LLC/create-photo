@@ -154,14 +154,16 @@ impl ClipboardState {
         Arc::default()
     }
 
-    /// Start a fresh generation: actions, taps and armed serves of the
-    /// superseded generation are dropped with it.
+    /// Start a fresh generation: unsatisfied actions of the superseded
+    /// generation are dropped with it, but taps already triggered by
+    /// completions stay owed — a new deliberate action claiming a fresh
+    /// read must not discard the previous action's pending insertion
+    /// (its tap carries its own image and document, still guarded at
+    /// drain time). Text supersession clears owed taps explicitly.
     fn begin_generation(&mut self) -> u64 {
         let old = self.generation;
         self.generation = self.generation.wrapping_add(1);
         self.actions.clear();
-        self.pending_taps.clear();
-        self.serve_queue.clear();
         self.generation_pasted = false;
         // Clipboard knowledge from the superseded generation is stale: a
         // text capture sets the flag again after this, in its own branch.
@@ -196,7 +198,6 @@ impl ClipboardState {
                 // newer generation's state).
                 if let Some(joined) = self.awaiting_events.pop_front() {
                     if joined == self.generation {
-                        self.serve_queue.clear();
                         self.known_empty = false;
                         self.suppress_paste = true;
                         self.decode_in_flight = Some(joined);
@@ -214,7 +215,6 @@ impl ClipboardState {
                     let generation = self.generation;
                     self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
                     self.decode_in_flight = Some(generation);
-                    self.serve_queue.clear();
                     self.known_empty = false;
                     self.suppress_paste = true;
                     return Some(generation);
@@ -238,6 +238,8 @@ impl ClipboardState {
                 self.begin_generation();
                 self.read_in_flight = None;
                 self.decode_in_flight = None;
+                self.pending_taps.clear();
+                self.serve_queue.clear();
                 self.known_empty = true;
                 None
             }
@@ -1214,6 +1216,30 @@ mod tests {
         assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())), "the first menu tap serves");
         assert_eq!(get_image(&state, &|| {}), Ok(Some(image)), "the second menu tap serves");
         assert_eq!(get_image(&state, &|| {}), Err(NOT_READY_MESSAGE.to_string()), "no third serving");
+    }
+
+    #[test]
+    fn new_claim_does_not_drop_an_undrained_tap() {
+        // F05 browser analog (Chromium, Geekom): the first read completes
+        // before its tap's frame drains, and a second deliberate menu
+        // paste claims a fresh read in between. Starting the new
+        // generation must not discard the first action's owed tap: both
+        // actions insert, each with its own image.
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let image_a: ClipboardImage = (1, 1, vec![41, 0, 0, 255]);
+        let image_b: ClipboardImage = (1, 1, vec![42, 0, 0, 255]);
+        let first = claim_gen(&state);
+        lock(&state).complete_image(first, true, image_a.clone(), None);
+        // No drain yet: the second menu paste arrives now.
+        let second = claim_gen(&state);
+        assert_ne!(second, first, "nothing is in flight, so the second paste starts its own read");
+        lock(&state).complete_image(second, true, image_b.clone(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, Some(DocId(1)));
+        assert_eq!(events.len(), 4, "both menu actions paste, neither tap lost to the new generation");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image_a)), "the first tap serves its own image A");
+        assert_eq!(get_image(&state, &|| {}), Ok(Some(image_b)), "the second tap serves its own image B");
     }
 
     #[test]
