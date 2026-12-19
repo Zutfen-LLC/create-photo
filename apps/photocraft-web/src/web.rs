@@ -517,23 +517,8 @@ impl eframe::App for WebShell {
         // keydown-vs-menu attribution from these, and a completion landing
         // after a document switch is dropped at drain time.
         let current_doc = self.app.session.active().map(|st| st.doc.id);
-        crate::web_clipboard::set_active_doc(&self.clipboard, current_doc);
         let typing = ctx.text_edit_focused() || self.app.ui.text_edit.is_some();
-        // Paste keydowns count only outside text fields: a field paste is
-        // served by `clipboard_get_text` and never claims a read, so
-        // counting it would misattribute the next menu claim to a keydown
-        // whose DOM event will never arrive.
-        let keydowns = if typing {
-            0
-        } else {
-            raw_input
-                .events
-                .iter()
-                .filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command))
-                .count() as u64
-        };
-        crate::web_clipboard::note_keydowns(&self.clipboard, keydowns);
-        crate::web_clipboard::drain_paste_events(&self.clipboard, &mut raw_input.events, typing, current_doc);
+        crate::web_clipboard::pre_input(&self.clipboard, self.app.owns_input(), typing, current_doc, &mut raw_input.events);
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
