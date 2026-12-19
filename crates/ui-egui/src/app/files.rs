@@ -602,7 +602,8 @@ impl PhotocraftApp {
     /// document's path unless saving a copy. A copy leaves the original's path and unsaved
     /// changes intact. Returns the path and the export warnings (also shown to the user), or
     /// `None` when the save went to a background job (#2017), which finishes it in
-    /// [`jobs_ui::tick`].
+    /// [`jobs_ui::tick`], or — on the web — to the deferred work whose notice the browser
+    /// paints before the encode ([`web_processing`](crate::web_processing)).
     pub(crate) fn write_document(&mut self, path: String, settings: &ExportSettings, copy: bool) -> Result<Option<(String, Vec<String>)>, String> {
         // The file holds the committed text and its name, not the layer's provisional "Layer N"
         // (#12047).
@@ -613,6 +614,27 @@ impl PhotocraftApp {
             // `start_save` checks the memory itself: other callers reach it directly.
             return jobs_ui::start_save(self, path, settings.clone(), copy, save, false);
         }
+        // The web build's page has one thread: a large encode runs in the next frame's logic,
+        // under the processing notice this frame paints first.
+        let heavy = self
+            .session
+            .active()
+            .map(|st| (st.doc.id, photocraft_io::estimate_export_bytes(&st.doc, &path)))
+            .filter(|(_, estimate)| crate::web_processing::saves_deferred(*estimate));
+        if let Some((doc, _)) = heavy {
+            self.queue_deferred_save(doc, path, settings, copy);
+            return Ok(None);
+        }
+        self.write_document_now(path, settings, copy)
+    }
+
+    /// [`Self::write_document`] running now: the encode, the write and the recording. The
+    /// deferred web save runs this too (with the document refocused), so both paths record the
+    /// same identity and unsaved state.
+    pub(crate) fn write_document_now(&mut self, path: String, settings: &ExportSettings, copy: bool) -> Result<Option<(String, Vec<String>)>, String> {
+        // The file holds the committed text and its name, not the layer's provisional "Layer N"
+        // (#12047).
+        crate::type_tool::commit_before_reading(self);
         // The file keeps the Layer Mask Display Options the document shows, also inherited ones.
         if let Some(index) = self.session.active_index() {
             self.session.own_mask_overlay(index);
@@ -626,6 +648,16 @@ impl PhotocraftApp {
         write(&path, &bytes)?;
         let revision = saved_revision_after_write(!self.services.write_unconfirmed, written, previous);
         self.saved(doc, revision, &path, &warnings, copy);
+        if self.services.write_unconfirmed {
+            // The platform only asked the browser to keep the bytes: record what was handed
+            // over (a copy keeps the document's own file and state, so it records nothing) and
+            // say what is actually known — not that the file was saved.
+            crate::dialogs::downloaded_ui::recorded(self, doc, written, &path, copy);
+            let name = file_open::display_name(&path);
+            self.ui.status = crate::i18n::fmt(tl!("Download started: {name}"), &[("name", name.as_str())]);
+            self.ui.status_error = false;
+            notices::post(self, tl!("Download started. Check your Downloads folder.").to_owned(), Vec::new(), craft::theme::variant::Tone::Neutral, None);
+        }
         Ok(Some((path, warnings)))
     }
 
@@ -829,9 +861,11 @@ impl PhotocraftApp {
         self.session.jobs().iter().any(|j| matches!(j.command.as_str(), "file.print" | "file.printOneCopy"))
     }
 
-    /// A save is running in the background.
+    /// A save is running in the background, or — on the web — is queued in the
+    /// deferred work whose notice is up (`web_processing`): the close paths
+    /// wait for it as for a worker.
     pub(crate) fn saving(&self) -> bool {
-        !self.jobs.saves.is_empty()
+        !self.jobs.saves.is_empty() || crate::web_processing::saving(self)
     }
 
     /// Save through the control session's capability-scoped writer. No file

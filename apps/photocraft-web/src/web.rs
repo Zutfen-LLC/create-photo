@@ -696,6 +696,10 @@ fn services(
         write: Some(Box::new(|path: &str, bytes: &[u8]| download(path, bytes))),
         // A download may be cancelled and never reports back: it doesn't save the document.
         write_unconfirmed: true,
+        // The page cannot show the browser's save dialog, so a save asks for its
+        // download's name in the editor and can be cancelled before anything is
+        // encoded (`download_name_ui`).
+        save_name_dialog: true,
         inbox: Some(inbox),
         place_inbox: Some(place_inbox),
         cursor_pos: Some(cursor_pos),

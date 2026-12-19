@@ -255,6 +255,9 @@ impl PhotocraftApp {
             allow_close: false,
             framework,
             file_dialog: None,
+            save_name: None,
+            web_work: Default::default(),
+            downloads: HashMap::new(),
             tiff_remembered: Default::default(),
             brush_tip: None,
             tip_cell: None,
@@ -327,6 +330,13 @@ impl eframe::App for PhotocraftApp {
 
     /// Drain the platform's tablet reader (WinTab, Wayland) before the frame's input is processed.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // While the web build's processing notice owns the window, this
+        // frame's events belong to it. Drop keys before shortcut capture,
+        // and pointer events before egui can route them against a new layout
+        // that the browser has not painted yet.
+        if crate::web_processing::owns_input(self) {
+            raw_input.events.clear();
+        }
         let frame_start = gpu_canvas::now_ms();
         let brush_repeats = crate::shortcut_dispatch::brush_shortcut_repeats(self, raw_input);
         self.framework_before_input_with_repeat(ctx, brush_repeats);

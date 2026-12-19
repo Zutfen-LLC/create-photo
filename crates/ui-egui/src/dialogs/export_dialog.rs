@@ -506,7 +506,7 @@ pub fn quick_export_selected_layers_png(app: &mut PhotocraftApp) -> Result<Value
     let docs = exportable_layers(&st.doc, layers)?;
     if let [only] = docs.as_slice() {
         let suggested = layer_export_suggestion(&only.name, "png");
-        return app.pick_export(&suggested, move |app, path| {
+        return app.pick_quick_export(&suggested, move |app, path| {
             if !path.to_ascii_lowercase().ends_with(".png") {
                 return Err("Quick Export as PNG writes .png files".into());
             }
@@ -1374,7 +1374,7 @@ fn pick_and_export(app: &mut PhotocraftApp, f: Map<String, Value>) -> Result<Val
     let doc = source_document(app, &f)?;
     let ext = s_fmt(&f);
     let suggested = if f.contains_key("__layer") { layer_export_suggestion(&doc.name, &ext) } else { format!("{}.{ext}", stem_of(&doc.name)) };
-    app.pick_export(&suggested, move |app, path| export_to(app, &f, &path))
+    app.pick_quick_export(&suggested, move |app, path| export_to(app, &f, &path))
 }
 
 /// The dialog settings `f` with the export size multiplied by `factor` (a Scale All row).
@@ -1647,7 +1647,7 @@ pub fn quick_export_png(app: &mut PhotocraftApp) -> Result<Value, String> {
         let st = app.session.active().ok_or("no document")?;
         let stem = st.doc.name.rsplit_once('.').map_or(st.doc.name.as_str(), |(a, _)| a);
         let (suggested, doc) = (format!("{stem}.{fmt}"), st.doc.id);
-        return app.pick_export(&suggested, move |app, path| {
+        return app.pick_quick_export(&suggested, move |app, path| {
             app.refocus(doc)?;
             quick_export(app, json!({"path": path}))
         });
