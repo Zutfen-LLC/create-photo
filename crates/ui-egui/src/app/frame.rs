@@ -72,6 +72,10 @@ impl PhotocraftApp {
             self.fps = self.fps * 0.9 + (1.0 / dt).min(240.0) * 0.1;
         }
         self.last_frame_time = now;
+        // Deferred web work first: it blocks the frame it runs in, so anything
+        // after it sees the state it produced, and its notice was painted by
+        // the frame that queued it (`web_processing`).
+        crate::web_processing::tick(self, ctx);
         self.sync_views();
         crate::brush_picker::note_recent(self);
         // A selection gone by any route puts the Selection Brush's bar back on Add (#16848).
@@ -130,11 +134,11 @@ impl PhotocraftApp {
         }
         let arrived: Vec<(String, Vec<u8>)> =
             self.services.inbox.as_ref().map(|q| std::mem::take(&mut *q.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
-        for (name, bytes) in arrived {
-            if let Err(e) = self.open_bytes(&name, &bytes) {
-                self.open_failed(&name, &e);
-            }
-        }
+        // Dropped files open in arrival order; a batch holding a file big
+        // enough for the web build's processing notice queues the whole batch
+        // ([`file_dialog::open_batch`]), so the small drops cannot overtake a
+        // large one and the last drop stays the active document.
+        self.open_batch(arrived);
         // Web drops onto the canvas, read since the last frame: placed below, one at a time.
         self.queue_web_places();
         // Finder double-click / Open With / Dock drops (macOS open-documents events).
@@ -208,6 +212,11 @@ impl PhotocraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_files(frame);
         self.poll_file_dialog();
+        // The deferred-work notice, drawn last so the pass that queues work — a file
+        // dialog's reply, a dialog's answer, the inbox's drops — also paints it: the
+        // browser composites this pass before the next one's logic runs the work
+        // (`web_processing`).
+        crate::web_processing::overlay(self, ui);
         // Issue any due `ui.screenshot` now that this pass's state is settled: a queued request
         // that has waited its passes and animation delay captures exactly this frame.
         #[cfg(not(target_arch = "wasm32"))]

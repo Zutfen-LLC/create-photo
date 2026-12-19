@@ -597,6 +597,12 @@ pub struct Services {
     /// cancel and which reports nothing back), so a save through it names the document but
     /// leaves its changes unsaved and the leave-page guard armed (#4962).
     pub write_unconfirmed: bool,
+    /// A save dialog asks for the download's name in the editor instead of taking the
+    /// suggested name at once (the web build, whose browser save dialog can't be shown from a
+    /// page): the name is edited and confirmed — or the save cancelled — before anything is
+    /// encoded or downloaded (`download_name_ui`). A host without it keeps the shell's own
+    /// save-dialog answer, as the desktop's platform pickers do.
+    pub save_name_dialog: bool,
     /// Encode and write in one step on a worker thread, so a large save doesn't freeze the
     /// window (#2017). With background jobs on, saves use it instead of `export` and `write`.
     pub save_file: Option<SaveFileFn>,

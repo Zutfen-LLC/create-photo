@@ -75,6 +75,7 @@ pub(crate) mod tool_memory;
 pub mod updates_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod warm;
+pub(crate) mod web_processing;
 
 use std::collections::HashMap;
 
@@ -804,6 +805,17 @@ pub struct PhotocraftApp {
     pub(crate) framework: app::framework::Framework,
     /// The file dialog in progress (see `file_dialog`).
     pub(crate) file_dialog: Option<file_dialog::Pending>,
+    /// A save asking for its download's name in the editor (the web build's
+    /// save dialog; `download_name_ui`), holding the save's continuation.
+    pub(crate) save_name: Option<dialogs::download_name_ui::SaveNameAsk>,
+    /// Work the web build deferred so its processing notice paints first
+    /// (`web_processing`): opens of large files and encodes of large saves,
+    /// one per frame under the notice.
+    pub(crate) web_work: web_processing::WebWork,
+    /// Each document's last browser download (the web build's unconfirmed
+    /// writes; `downloaded_ui`): what it carried and what it was named, so a
+    /// close can be asked about with wording that says what happened.
+    pub(crate) downloads: HashMap<photocraft_doc::DocId, dialogs::downloaded_ui::Downloaded>,
     /// What the last TIFF Options answer chose; it outlives a prompt.
     pub(crate) tiff_remembered: tiff_options_ui::Remembered,
     /// Pen pressure/tilt from the platform (see `stylus`).
