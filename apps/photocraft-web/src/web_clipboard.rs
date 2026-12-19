@@ -163,6 +163,9 @@ impl ClipboardState {
         self.pending_taps.clear();
         self.serve_queue.clear();
         self.generation_pasted = false;
+        // Clipboard knowledge from the superseded generation is stale: a
+        // text capture sets the flag again after this, in its own branch.
+        self.known_empty = false;
         // Keydown gestures of the superseded generation will never match a
         // future event: their events arrive stale by generation instead.
         self.awaiting_events.retain(|g| *g != old);
@@ -370,7 +373,12 @@ impl ClipboardState {
             return;
         }
         self.text = text.filter(|t| !t.is_empty());
-        self.known_empty = true;
+        // Deliberately not `known_empty`: that flag short-circuits the next
+        // paste into an empty answer without attempting a read, so a
+        // permission denial (or an image copied since) would be misreported
+        // as an empty clipboard on exactly that next paste. The empty
+        // result is already reported in the status message above; the next
+        // paste must read the clipboard again and report what it finds.
         self.status = Some(message);
     }
 
@@ -1343,6 +1351,33 @@ mod tests {
         assert_eq!(take_status(&state), Some((EMPTY_MESSAGE.to_string(), false)));
         assert_eq!(get_text(&state).expect("the read text is kept"), Some("words".to_string()));
         assert_ne!(UNAVAILABLE_MESSAGE, EMPTY_MESSAGE, "unavailable is not reported as empty: {UNAVAILABLE_MESSAGE}");
+    }
+
+    #[test]
+    fn empty_read_result_does_not_short_circuit_the_next_paste() {
+        // F07a (Chromium, Geekom): a read that completes with no image —
+        // the File > New size probe on an empty clipboard is the field
+        // case — reported "empty", and the NEXT deliberate paste (with
+        // read permission since denied) also reported "empty" without
+        // attempting a read. Only the attempt after that named the
+        // denial. An empty read result must report once and never arm
+        // the next paste to skip its own read.
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let generation = claim_gen(&state);
+        lock(&state).complete_read_without_image(generation, None, (EMPTY_MESSAGE.to_string(), false));
+        assert_eq!(take_status(&state), Some((EMPTY_MESSAGE.to_string(), false)), "the empty result itself is reported");
+
+        let reads = AtomicUsize::new(0);
+        let start = || {
+            reads.fetch_add(1, Ordering::Relaxed);
+        };
+        assert_eq!(get_image(&state, &start), Err(NOT_READY_MESSAGE.to_string()), "the next paste attempts a real read, not a stale empty answer");
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        let denied = claim_gen(&state);
+        lock(&state).complete_failure(denied, true, DENIED_MESSAGE.to_string());
+        assert_eq!(take_status(&state), Some((DENIED_MESSAGE.to_string(), true)), "the denial is reported as a denial");
     }
 
     /// An app whose clipboard services are this module's, as the web shell
