@@ -131,6 +131,11 @@ pub(crate) struct ClipboardState {
     serve_queue: VecDeque<PendingTap>,
     /// A message for the status line, drained by the shell into the app.
     status: Option<(String, bool)>,
+    /// A paste key press was withheld from the app ([`drain_paste_events`])
+    /// and its release has not been seen yet. The app maps a V release with
+    /// no press behind it to a paste of its own, so the release is withheld
+    /// with its press, whichever frame it lands in.
+    release_owed: bool,
     /// The web build's processing notice owns input (the last frame said
     /// so): paste events arriving now belong to no gesture the app will
     /// act on and are ignored ([`ClipboardState::discard_gestures`]).
@@ -204,6 +209,7 @@ impl ClipboardState {
         self.serve_queue.clear();
         self.keydowns_pending = 0;
         self.suppress_paste = false;
+        self.release_owed = false;
         self.text = None;
         self.known_empty = false;
         self.status = None;
@@ -572,14 +578,36 @@ pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui:
         }
         (std::mem::take(&mut state.suppress_paste), taps)
     };
+    // A press withheld in an earlier frame takes its release with it, and a
+    // new unwithheld V press ends the wait: that gesture's release is its own.
+    let mut release_owed = lock(state).release_owed;
+    if release_owed {
+        events.retain(|e| match e {
+            egui::Event::Key { key: egui::Key::V, pressed: false, .. } if release_owed => {
+                release_owed = false;
+                false
+            }
+            egui::Event::Key { key: egui::Key::V, pressed: true, .. } => {
+                release_owed = false;
+                true
+            }
+            _ => true,
+        });
+    }
     if suppress {
         events.retain(|e| match e {
-            egui::Event::Key { key: egui::Key::V, modifiers, .. } if modifiers.command => false,
+            egui::Event::Key { key: egui::Key::V, pressed, modifiers, .. } if modifiers.command => {
+                // A withheld press owes the release that follows it, unless
+                // that release is withheld in this pass too.
+                release_owed = *pressed;
+                false
+            }
             egui::Event::PasteImage(_) => false,
             egui::Event::Paste(_) => typing,
             _ => true,
         });
     }
+    lock(state).release_owed = release_owed;
     for _ in 0..injected {
         let press = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
         let release = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::COMMAND };
@@ -922,6 +950,73 @@ mod tests {
         assert_eq!(s.keydowns_pending, 0, "no keydown is waiting to be attributed");
         assert!(!s.suppress_paste, "no paste key is being withheld");
         assert!(s.status.is_none(), "no message is queued");
+    }
+
+    /// Frames through the shell's bridge and the app's clipboard-key mapping
+    /// (`shortcuts::clipboard_keys`, which the app's raw-input hook runs next):
+    /// the events the app's shortcuts would see.
+    fn through_app_keys(state: &SharedClipboard, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let mut raw = egui::RawInput { events, ..Default::default() };
+        pre_input(state, false, false, None, &mut raw.events);
+        photocraft_ui_egui::shortcuts::clipboard_keys(ctx, false, &mut raw, &mut || None);
+        raw.events
+    }
+
+    fn command_v_presses(events: &[egui::Event]) -> usize {
+        events.iter().filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command)).count()
+    }
+
+    #[test]
+    fn release_of_a_withheld_paste_key_does_not_paste_again() {
+        // The capture beats the keydown's frame, so the bridge withholds the V
+        // press and injects its own tap once the image is decoded. The key's
+        // release comes later (a person holds Ctrl+V for ~100 ms) while Ctrl is
+        // still down: the app maps a V release without a seen press to a paste,
+        // which would insert the image a second time from one gesture.
+        let state = ClipboardState::new_shared();
+        let ctx = egui::Context::default();
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
+        let frame_one = through_app_keys(&state, &ctx, vec![command_v(true)]);
+        assert_eq!(command_v_presses(&frame_one), 0, "the withheld press runs nothing");
+        lock(&state).complete_image(generation, false, red(), None);
+        let frame_two = through_app_keys(&state, &ctx, Vec::new());
+        assert_eq!(command_v_presses(&frame_two), 1, "the tap pastes once");
+        let frame_three = through_app_keys(&state, &ctx, vec![command_v(false)]);
+        assert_eq!(command_v_presses(&frame_three), 0, "the release of the withheld press pastes nothing");
+        assert!(!frame_three.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, .. })), "the release is withheld with its press");
+    }
+
+    #[test]
+    fn release_with_ctrl_already_lifted_is_paired_too() {
+        let state = ClipboardState::new_shared();
+        let ctx = egui::Context::default();
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
+        through_app_keys(&state, &ctx, vec![command_v(true)]);
+        lock(&state).complete_image(generation, false, red(), None);
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 1);
+        let late = egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![late])), 0);
+        // The pairing is spent: the next gesture's release is its own.
+        let next = lock(&state).on_paste_event(Some("image/png"), None).expect("next capture");
+        let again = through_app_keys(&state, &ctx, vec![command_v(true)]);
+        assert_eq!(command_v_presses(&again), 0);
+        lock(&state).complete_image(next, false, red(), None);
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 1);
+        assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(false)])), 0);
+    }
+
+    #[test]
+    fn a_plain_v_release_after_a_paste_is_not_swallowed_twice() {
+        // The Move tool's V key: its press and release are the app's own.
+        let state = ClipboardState::new_shared();
+        let ctx = egui::Context::default();
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
+        through_app_keys(&state, &ctx, vec![command_v(true), command_v(false)]);
+        lock(&state).complete_image(generation, false, red(), None);
+        through_app_keys(&state, &ctx, Vec::new());
+        let plain = |pressed| egui::Event::Key { key: egui::Key::V, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let seen = through_app_keys(&state, &ctx, vec![plain(true), plain(false)]);
+        assert_eq!(seen.iter().filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, .. })).count(), 2, "plain V press and release both reach the app");
     }
 
     #[test]
