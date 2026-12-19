@@ -331,13 +331,11 @@ impl eframe::App for PhotocraftApp {
     /// Drain the platform's tablet reader (WinTab, Wayland) before the frame's input is processed.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // While the web build's processing notice owns the window, this
-        // frame's keys belong to it: drop them before the runtime's key
-        // stage strips the input, so a key pressed under the notice fires
-        // nothing however long the browser held it during the block — by
-        // dispatch time `web_processing::tick` may have emptied the queue,
-        // and queue occupancy can no longer refuse it (#43/#45 round 3).
+        // frame's events belong to it. Drop keys before shortcut capture,
+        // and pointer events before egui can route them against a new layout
+        // that the browser has not painted yet.
         if crate::web_processing::owns_input(self) {
-            raw_input.events.retain(|e| !matches!(e, egui::Event::Key { .. }));
+            raw_input.events.clear();
         }
         let frame_start = gpu_canvas::now_ms();
         let brush_repeats = crate::shortcut_dispatch::brush_shortcut_repeats(self, raw_input);

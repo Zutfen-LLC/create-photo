@@ -16,6 +16,11 @@
 //! [`saves_deferred`] are wasm-only gates), and its worker threads keep their
 //! own progress UIs (`jobs_ui`).
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::dialog::BlockingOverlay;
 use craft::ui::display::{Progress, Shade, Text};
@@ -82,9 +87,29 @@ pub(crate) struct WebWork {
     /// arms a block-proportional count: a notice-period key the browser
     /// held during the block reaches the app only after the block ends,
     /// however many slow compositor frames that takes, and the passes keep
-    /// dropping it at the raw-input hook ([`Self::owns_input`]) until it is
+    /// dropping it at the raw-input hook ([`owns_input`]) until it is
     /// gone (#43/#45 round 3).
     settle: u8,
+    /// The final item's title and file line, without retaining its work or data.
+    settling_notice: Option<SettlingNotice>,
+}
+
+struct SettlingNotice {
+    label: String,
+    file: String,
+    ready_painted: Arc<AtomicBool>,
+}
+
+// Event callbacks can generate several UI passes before the browser paints.
+// Only painting the notice-free frame releases the web input gate.
+#[cfg(target_arch = "wasm32")]
+struct ReadyPaint(Arc<AtomicBool>);
+
+#[cfg(target_arch = "wasm32")]
+impl eframe::egui_wgpu::CallbackTrait for ReadyPaint {
+    fn paint(&self, _: egui::PaintCallbackInfo, _: &mut eframe::wgpu::RenderPass<'static>, _: &eframe::egui_wgpu::CallbackResources) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Whether a file of `bytes` opens under the notice. Never on a non-web build,
@@ -99,13 +124,6 @@ pub(crate) fn saves_deferred(estimate: u64) -> bool {
     cfg!(target_arch = "wasm32") && estimate >= SAVE_DEFER_BYTES
 }
 
-/// Whether any deferred work is queued (the notice is up): shortcuts refuse while
-/// it is, so nothing starts from keys aimed at a static notice (#43/#45
-/// round 2).
-pub(crate) fn busy(app: &PhotocraftApp) -> bool {
-    !app.web_work.queue.is_empty()
-}
-
 /// Whether the notice owns the frame whose input is arriving: work is queued
 /// (the notice is up, or this frame runs the final item) or the passes right
 /// after it are still settling. The app's raw-input hook drops the frame's
@@ -114,7 +132,7 @@ pub(crate) fn busy(app: &PhotocraftApp) -> bool {
 /// held it — queue occupancy at dispatch time can no longer tell, because
 /// this frame may drain the final item (#43/#45 round 3).
 pub(crate) fn owns_input(app: &PhotocraftApp) -> bool {
-    !app.web_work.queue.is_empty() || app.web_work.settle > 0
+    !app.web_work.queue.is_empty() || app.web_work.settling_notice.as_ref().is_some_and(|notice| !notice.ready_painted.load(Ordering::Relaxed))
 }
 
 /// Queue an open of `bytes` under the notice; the work runs in the next frame's
@@ -207,8 +225,8 @@ impl PhotocraftApp {
 }
 
 /// Runs one deferred item per frame, early in the frame's logic, and keeps
-/// frames coming while any is left. The pass that runs the work and the one
-/// after it drop their input (the module docs say why). `settle` is how long
+/// frames coming through the last settling pass. Work and settling passes
+/// drop their input (the module docs say why). `settle` here is how long
 /// queued work must wait before running (see [`NOTICE_SETTLE`]; tests pass
 /// zero).
 pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
@@ -217,16 +235,23 @@ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
 /// [`tick`] with an explicit minimum age for queued work.
 pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: std::time::Duration) {
-    if app.web_work.settle > 0 {
-        app.web_work.settle -= 1;
-        ctx.input_mut(|i| i.events.clear());
+    if let Some(notice) = &app.web_work.settling_notice {
+        if notice.ready_painted.load(Ordering::Relaxed) {
+            app.web_work.settling_notice = None;
+        } else {
+            ctx.input_mut(|i| i.events.clear());
+            if ctx.input(|i| i.viewport().visible().unwrap_or(true)) {
+                app.web_work.settle = app.web_work.settle.saturating_sub(1);
+                ctx.request_repaint();
+            }
+        }
     }
     let Some(work) = app.web_work.queue.first() else { return };
     // The notice is up across the whole queue: input any of these passes is
     // handed is dropped, so a click aimed at the notice never lands on the
     // document that appears under it and a keypress during a later item's
     // wait starts nothing (#43/#45 round 2). The fired shortcuts are refused
-    // separately (`busy`, and the carried decision, in `shortcuts::handle`).
+    // separately in `shortcuts::handle`.
     ctx.input_mut(|i| i.events.clear());
     if work.queued_at.elapsed() < settle {
         // The notice is up; let it paint while the work waits out its settle.
@@ -234,6 +259,10 @@ pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: st
         return;
     }
     let work = app.web_work.queue.remove(0);
+    if app.web_work.queue.is_empty() {
+        app.web_work.settling_notice =
+            Some(SettlingNotice { label: work.label.clone(), file: work.file_line(), ready_painted: Arc::new(AtomicBool::new(false)) });
+    }
     (work.run)(app, ctx);
     // A block-proportional settle, not a fixed one: a notice-period key the
     // browser held during the block arrives only after the block ends, and
@@ -243,20 +272,29 @@ pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: st
     // raw-input hook ([`owns_input`]) wherever it lands; the block is
     // seconds long by construction, so this is far below its length
     // (#43/#45 round 3).
-    let block_passes = (work.queued_at.elapsed().as_millis() / 250) as u8;
-    app.web_work.settle = 3u8.saturating_add(block_passes.min(27));
-    if !app.web_work.queue.is_empty() {
-        ctx.request_repaint();
-    }
+    let block_passes = work.queued_at.elapsed().as_millis() / 250;
+    app.web_work.settle = 3 + block_passes.min(27) as u8;
+    ctx.request_repaint();
 }
 
-/// The processing notice over the window while deferred work is queued: the
-/// head item's title, its file line and an indeterminate bar, with the
-/// local-only note. No cancel is offered: the work cannot be interrupted, and
-/// an inactive control would only mislead.
+/// The processing notice while deferred work or input settling owns the window.
+/// Keep the final item's notice until the pass that presents the ready canvas.
+/// No cancel is offered: the work cannot be interrupted.
 pub(crate) fn overlay(app: &mut PhotocraftApp, ui: &mut egui::Ui) {
-    let Some(work) = app.web_work.queue.first() else { return };
-    let (label, file) = (work.label.clone(), work.file_line());
+    let work = &app.web_work;
+    let (label, file) = if let Some(head) = work.queue.first() {
+        (head.label.clone(), head.file_line())
+    } else {
+        let Some(notice) = &work.settling_notice else { return };
+        if work.settle == 0 {
+            #[cfg(target_arch = "wasm32")]
+            ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(ui.clip_rect(), ReadyPaint(notice.ready_painted.clone())));
+            #[cfg(not(target_arch = "wasm32"))]
+            notice.ready_painted.store(true, Ordering::Relaxed);
+            return;
+        }
+        (notice.label.clone(), notice.file.clone())
+    };
     let note = tl!("Processing locally in your browser").to_owned();
     let mut open = true;
     BlockingOverlay::new(label.clone()).opened(Bind::bound(&mut open)).card(true).show(ui, |ui, _| {
@@ -615,17 +653,91 @@ mod tests {
         h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
         steps(&mut h, 3);
         assert_eq!(h.state().ui.tool, tool_before, "the letter does not replay after the notice");
+        for _ in 0..=30 {
+            if !owns_input(h.state()) {
+                break;
+            }
+            steps(&mut h, 1);
+        }
+        assert!(!owns_input(h.state()), "settling completes without input");
         // Control: a fresh press after input has fully resumed still switches
         // (the tap shape, then the frames that take the key and run its command).
         h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
-        // The control stands for a press long after the notice: its settle
-        // passes are long since spent (the deterministic seam; no sleep).
-        h.state_mut().web_work.settle = 0;
         h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         steps(&mut h, 5);
         assert_eq!(h.state().ui.tool, crate::state::Tool::Brush, "a fresh B after input resumes switches");
+    }
+
+    #[test]
+    fn the_notice_and_input_settle_end_together_without_new_input() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT as _, Queryable};
+
+        let (mut app, written) = app();
+        app.run("file.new", json!({ "width": 400, "height": 300 })).unwrap();
+        let ctx = app.ctx().clone();
+        let mut h = egui_kittest::Harness::builder().with_context(ctx).with_size(egui::vec2(1440.0, 900.0)).build_eframe(move |_| app);
+        h.run_steps(8);
+        let before = h.state().ui.tool;
+        assert_ne!(before, crate::state::Tool::Brush);
+        let pointer = h.state().last_canvas_rect.center();
+        h.hover_at(pointer);
+        h.step();
+        let doc = h.state().session.active().unwrap().doc.id;
+        h.state_mut().queue_deferred_save(doc, "ready.psd".into(), &Default::default(), false, 64 * 1024 * 1024);
+        hold_the_notice(h.state_mut());
+        h.step();
+        let visible = |h: &egui_kittest::Harness<Box<PhotocraftApp>>| {
+            h.query_all_by_role(Role::Label).any(|n| n.accesskit_node().label().as_deref() == Some("Processing locally in your browser"))
+        };
+        assert!(visible(&h), "the queued operation has painted its notice");
+        make_the_head_due(h.state_mut());
+        h.step();
+        assert!(queued(h.state()).is_empty());
+        assert_eq!(*written.borrow(), ["ready.psd"]);
+        assert!(owns_input(h.state()), "input is still settling after the operation completed");
+        for _ in 0..=30 {
+            assert_eq!(visible(&h), owns_input(h.state()), "the painted notice must track input readiness");
+            if !visible(&h) {
+                break;
+            }
+            assert!(h.ctx.has_requested_repaint(), "settling must keep scheduling frames without input");
+            h.step();
+        }
+        assert!(!visible(&h) && !owns_input(h.state()), "idle repaints must finish settling: notice={}, remaining={}", visible(&h), h.state().web_work.settle);
+        let zoom = h.state().current_zoom();
+        h.event_modifiers(
+            egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::ALT,
+            },
+            egui::Modifiers::ALT,
+        );
+        h.key_press(egui::Key::B);
+        h.step();
+        assert_ne!(h.state().current_zoom(), zoom, "the first fresh canvas gesture must zoom");
+        h.run_steps(2);
+        assert_eq!(h.state().ui.tool, crate::state::Tool::Brush, "the first fresh B must switch tools");
+    }
+
+    #[test]
+    fn a_long_operation_saturates_settle_before_the_count_can_wrap() {
+        let (mut app, _) = app();
+        app.web_work.queue.push(Deferred {
+            label: "Test work".into(),
+            name: String::new(),
+            bytes: None,
+            save: None,
+            queued_at: web_time::Instant::now() - std::time::Duration::from_secs(64),
+            run: Box::new(|_, _| {}),
+        });
+        run_pass(&mut app, Default::default());
+        assert_eq!(app.web_work.settle, 30, "64 seconds would wrap a narrowed pass count to zero");
     }
 
     /// The notice's own frame, as a user sees it: the title, the file line, the bar and the

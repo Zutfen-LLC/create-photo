@@ -386,7 +386,7 @@ pub fn clipboard_keys(ctx: &egui::Context, typing: bool, raw: &mut egui::RawInpu
 pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
     let fired = std::mem::take(&mut app.framework.fired);
     let declined = std::mem::take(&mut app.framework.declined);
-    if crate::screen_picker::busy(app) || crate::web_processing::busy(app) {
+    if crate::screen_picker::busy(app) || crate::web_processing::owns_input(app) {
         // The screen picker and the web build's processing notice own the
         // window while they are up: nothing starts from keys aimed at them
         // (#43/#45 round 2 — the notice drops the passes' input in
