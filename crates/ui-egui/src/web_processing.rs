@@ -79,10 +79,11 @@ pub(crate) struct WebWork {
     /// Work waiting to run, one item per frame.
     queue: Vec<Deferred>,
     /// Passes left whose input is dropped (see the module docs). Round 3
-    /// arms three: a notice-period key the browser held during the block
-    /// reaches the app one to two frames after it ended, and the passes
-    /// keep dropping it at the raw-input hook ([`Self::owns_input`]) until
-    /// it is gone (#43/#45 round 3).
+    /// arms a block-proportional count: a notice-period key the browser
+    /// held during the block reaches the app only after the block ends,
+    /// however many slow compositor frames that takes, and the passes keep
+    /// dropping it at the raw-input hook ([`Self::owns_input`]) until it is
+    /// gone (#43/#45 round 3).
     settle: u8,
 }
 
@@ -234,11 +235,16 @@ pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: st
     }
     let work = app.web_work.queue.remove(0);
     (work.run)(app, ctx);
-    // Three settling passes, not one: a notice-period key the browser held
-    // during the block arrives one to two frames after it ended, and each
-    // frame's raw-input hook ([`owns_input`]) drops it while the settle is
-    // up (#43/#45 round 3).
-    app.web_work.settle = 3;
+    // A block-proportional settle, not a fixed one: a notice-period key the
+    // browser held during the block arrives only after the block ends, and
+    // how many slow frames that is the browser's own (in qualification a
+    // ~19 s SwiftShader block's key landed past a three-pass window). An
+    // extra pass per ~250 ms of block, capped at 30, drops it at the
+    // raw-input hook ([`owns_input`]) wherever it lands; the block is
+    // seconds long by construction, so this is far below its length
+    // (#43/#45 round 3).
+    let block_passes = (work.queued_at.elapsed().as_millis() / 250) as u8;
+    app.web_work.settle = 3u8.saturating_add(block_passes.min(27));
     if !app.web_work.queue.is_empty() {
         ctx.request_repaint();
     }
@@ -614,6 +620,9 @@ mod tests {
         h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+        // The control stands for a press long after the notice: its settle
+        // passes are long since spent (the deterministic seam; no sleep).
+        h.state_mut().web_work.settle = 0;
         h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
         steps(&mut h, 5);
         assert_eq!(h.state().ui.tool, crate::state::Tool::Brush, "a fresh B after input resumes switches");
