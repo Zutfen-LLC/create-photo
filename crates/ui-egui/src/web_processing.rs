@@ -80,6 +80,15 @@ pub(crate) struct WebWork {
     queue: Vec<Deferred>,
     /// Passes left whose input is dropped (see the module docs).
     settle: u8,
+    /// Frames left whose collected shortcuts are refused: the keys the
+    /// runtime fires while the notice owns the input — and keys delivered to
+    /// the pass right after the final item drained, whose press happened
+    /// under the notice — reach `framework_before_input` one frame after
+    /// they fired, by which time [`tick`] may have emptied the queue, so
+    /// queue occupancy alone cannot tell the collector whether the keys
+    /// belonged to the notice (#43/#45 round 3). [`tick`] re-arms this while
+    /// the notice owns the input; the collection call consumes the window.
+    notice_block_frames: u8,
 }
 
 /// Whether a file of `bytes` opens under the notice. Never on a non-web build,
@@ -94,11 +103,21 @@ pub(crate) fn saves_deferred(estimate: u64) -> bool {
     cfg!(target_arch = "wasm32") && estimate >= SAVE_DEFER_BYTES
 }
 
-/// Whether deferred work is queued (the notice is up): shortcuts refuse while
+/// Whether any deferred work is queued (the notice is up): shortcuts refuse while
 /// it is, so nothing starts from keys aimed at a static notice (#43/#45
 /// round 2).
 pub(crate) fn busy(app: &PhotocraftApp) -> bool {
     !app.web_work.queue.is_empty()
+}
+
+/// Whether this frame's input collection still refuses the shortcuts of
+/// notice-owned passes (#43/#45 round 3): the caller consumes the fired
+/// commands without replay and takes the window, which then counts down over
+/// the frames a notice-adjacent key's commands can still arrive in.
+pub(crate) fn take_notice_block_frame(app: &mut PhotocraftApp) -> bool {
+    let block = app.web_work.notice_block_frames > 0;
+    app.web_work.notice_block_frames = app.web_work.notice_block_frames.saturating_sub(1);
+    block
 }
 
 /// Queue an open of `bytes` under the notice; the work runs in the next frame's
@@ -201,16 +220,29 @@ pub(crate) fn tick(app: &mut PhotocraftApp, ctx: &egui::Context) {
 
 /// [`tick`] with an explicit minimum age for queued work.
 pub(crate) fn tick_with(app: &mut PhotocraftApp, ctx: &egui::Context, settle: std::time::Duration) {
+    let mut notice_owned = app.web_work.settle > 0;
     if app.web_work.settle > 0 {
         app.web_work.settle -= 1;
         ctx.input_mut(|i| i.events.clear());
+    }
+    if app.web_work.queue.first().is_some() {
+        notice_owned = true;
+    }
+    // Carry the suppression decision to the input collection: the keys the
+    // runtime fires while the notice owns the input — and keys delivered to
+    // the pass right after this one drained the final item — are collected
+    // one frame later, when queue occupancy can no longer refuse them
+    // (#43/#45 round 3). The window is re-armed while the notice owns the
+    // input and consumed (`take_notice_block_frame`) at the collection.
+    if notice_owned {
+        app.web_work.notice_block_frames = 3;
     }
     let Some(work) = app.web_work.queue.first() else { return };
     // The notice is up across the whole queue: input any of these passes is
     // handed is dropped, so a click aimed at the notice never lands on the
     // document that appears under it and a keypress during a later item's
     // wait starts nothing (#43/#45 round 2). The fired shortcuts are refused
-    // separately (`busy`, in `shortcuts::handle`).
+    // separately (`busy`, and the carried decision, in `shortcuts::handle`).
     ctx.input_mut(|i| i.events.clear());
     if work.queued_at.elapsed() < settle {
         // The notice is up; let it paint while the work waits out its settle.
@@ -493,6 +525,111 @@ mod tests {
         }
         assert!(queued(h.state()).is_empty(), "the backlog drains");
         assert_eq!(h.state().ui.tool, tool_before, "the dropped letter is not delivered after the notice either");
+    }
+
+    /// The deterministic settle seam: the production notice waits
+    /// [`NOTICE_SETTLE`] of wall clock, and a single harness pass can take
+    /// longer than that (a pass carrying key events measured ~360 ms), so no
+    /// reset of a past timestamp can hold the notice across a chosen pass.
+    /// Holding instead stamps the head item an hour in the future —
+    /// `elapsed()` saturates to zero, so every pass holds however slow it is
+    /// — and draining stamps it past the settle, so the very next logic pass
+    /// runs it. No sleeps.
+    #[cfg(test)]
+    fn hold_the_notice(app: &mut PhotocraftApp) {
+        if let Some(work) = app.web_work.queue.first_mut() {
+            work.queued_at = web_time::Instant::now() + std::time::Duration::from_secs(3600);
+        }
+    }
+
+    /// The drain half of the seam: the head item's settle is due.
+    #[cfg(test)]
+    fn make_the_head_due(app: &mut PhotocraftApp) {
+        if let Some(work) = app.web_work.queue.first_mut() {
+            work.queued_at = web_time::Instant::now() - NOTICE_SETTLE - std::time::Duration::from_secs(3600);
+        }
+    }
+
+    /// A tool letter recorded while the notice is up must not switch tools at
+    /// the frame boundary: with one deferred item left, the pass that drains
+    /// the queue runs before `shortcuts::handle`, so the handler can no longer
+    /// tell from queue occupancy alone that the recorded letter belonged to
+    /// the notice (#43/#45 round 3). The open itself must complete, the letter
+    /// must not switch on the completion frame nor replay on the frame after
+    /// it, and a fresh press after input resumes must still switch.
+    #[test]
+    fn a_tool_letter_recorded_under_the_notice_switches_no_tool_at_the_frame_boundary() {
+        let (mut app, _written) = app();
+        app.run("file.new", json!({ "width": 64, "height": 48, "name": "Untitled-1" })).unwrap();
+        app.run("layer.new.layer", json!({})).unwrap();
+        let psd = {
+            let mut probe = PhotocraftApp::new(
+                photocraft_engine::Session::new(),
+                crate::Services {
+                    export: Some(Box::new(|doc, path, _| {
+                        photocraft_io::export(doc, path, &Default::default()).map(|r| (r.bytes, r.warnings)).map_err(|e| e.to_string())
+                    })),
+                    write: Some(Box::new(|_, _| Ok(()))),
+                    ..Default::default()
+                },
+            );
+            probe.run("file.new", json!({ "width": 8, "height": 6, "name": "queued" })).unwrap();
+            let bytes = Rc::new(RefCell::new(Vec::new()));
+            let b = bytes.clone();
+            probe.services.write = Some(Box::new(move |_, data| {
+                *b.borrow_mut() = data.to_vec();
+                Ok(())
+            }));
+            probe.save_as(Some("queued.psd".into())).unwrap();
+            bytes.borrow().clone()
+        };
+        // Exactly one deferred open, queued after the warm-up: the harness's
+        // warm-up passes must not drain it, so the deterministic seam starts
+        // here — every pass before the drain has the head item's age reset to
+        // zero (held notice), and the drain pass alone has it past the settle.
+        let mut h = frames(app);
+        let tool_before = h.state().ui.tool;
+        assert_ne!(tool_before, crate::state::Tool::Brush, "the test needs a tool the B key would change away from");
+        queue_open(h.state_mut(), "queued.psd".into(), psd, None, None, None);
+        hold_the_notice(h.state_mut());
+        steps(&mut h, 1); // the notice's first painted pass
+        assert_eq!(queued(h.state()).len(), 1, "the notice holds the open");
+        // A B tap while the notice is up (the `shortcut_dispatch::tests::tap`
+        // shape: modifiers, press and release), its pass under the held
+        // notice, and then — with no spare frame, as in the browser, whose
+        // next logic pass after the key's is the one that drains — the drain.
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        steps(&mut h, 1); // the letter's pass: the notice is up, the fired command is recorded
+        assert_eq!(queued(h.state()).len(), 1, "the notice spans the letter's pass");
+        // The deterministic seam: the very next logic pass drains the queue.
+        make_the_head_due(h.state_mut());
+        steps(&mut h, 1);
+        {
+            let st = h.state().session.active().expect("the deferred open completed");
+            assert_eq!(st.doc.name, "queued.psd");
+            assert_eq!((st.doc.size.width, st.doc.size.height), (8, 6));
+        }
+        assert!(queued(h.state()).is_empty(), "the one queued item drained");
+        assert_eq!(h.state().ui.tool, tool_before, "no tool switch on the completion frame");
+        // A second B the user pressed as the document appeared: the browser
+        // delivers it to the input-discard pass after the block. It must not
+        // replay there, nor on the passes its fired command can still reach
+        // the handler from (a held-back press replays one pass later).
+        h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+        steps(&mut h, 3);
+        assert_eq!(h.state().ui.tool, tool_before, "the letter does not replay after the notice");
+        // Control: a fresh press after input has fully resumed still switches
+        // (the tap shape, then the frames that take the key and run its command).
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        steps(&mut h, 5);
+        assert_eq!(h.state().ui.tool, crate::state::Tool::Brush, "a fresh B after input resumes switches");
     }
 
     /// The notice's own frame, as a user sees it: the title, the file line, the bar and the

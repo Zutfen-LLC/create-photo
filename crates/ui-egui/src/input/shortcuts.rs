@@ -392,7 +392,12 @@ pub fn handle(app: &mut PhotocraftApp, ctx: &egui::Context) {
         // (#43/#45 round 2 — the notice drops the passes' input in
         // `web_processing::tick`; the keys' fired commands are refused here,
         // so a shortcut recorded before the pass cannot start a duplicate
-        // save or an edit under the notice).
+        // save or an edit under the notice). Round 3: the keys delivered
+        // around the notice's final frame are refused one step earlier
+        // still — their commands are consumed at the input collection
+        // (`framework_before_input`, on `web_processing::tick`'s authority),
+        // because by the time they reach this handler the queue is already
+        // empty and occupancy can no longer refuse them.
         return;
     }
     crate::shortcut_dispatch::run_fired(app, ctx, &fired);

@@ -815,8 +815,17 @@ impl PhotocraftApp {
         crate::shortcut_dispatch::update_view_shortcut_target(self, ctx);
         embed::before_input(ctx, |output: FrameOutput| {
             crate::shortcut_dispatch::record_chrome_toggles(ctx, &output.chrome_toggles);
-            self.framework.fired.extend(output.fired);
-            self.framework.declined.extend(output.declined);
+            // While the web build's processing notice owned the input — this
+            // frame or the one before — the keys' fired commands belong to
+            // the notice: they are consumed here, never replayed
+            // (#43/#45 round 3; `web_processing::tick` arms the window, and
+            // by dispatch time it may have emptied the queue, so the
+            // handler's occupancy check can no longer refuse them).
+            let notice_block = crate::web_processing::take_notice_block_frame(self);
+            if !notice_block {
+                self.framework.fired.extend(output.fired);
+                self.framework.declined.extend(output.declined);
+            }
             self.framework.delivered.extend(output.delivered);
             self.framework.refused |= output.refused;
             self.framework.frame_input(&mut self.session, ctx, &self.ui.theme, gate, latched, shortcuts_repeat)
