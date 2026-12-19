@@ -621,8 +621,8 @@ impl PhotocraftApp {
             .active()
             .map(|st| (st.doc.id, photocraft_io::estimate_export_bytes(&st.doc, &path)))
             .filter(|(_, estimate)| crate::web_processing::saves_deferred(*estimate));
-        if let Some((doc, estimate)) = heavy {
-            self.queue_deferred_save(doc, path, settings, copy, estimate);
+        if let Some((doc, _)) = heavy {
+            self.queue_deferred_save(doc, path, settings, copy);
             return Ok(None);
         }
         self.write_document_now(path, settings, copy)
