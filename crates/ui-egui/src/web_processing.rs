@@ -57,7 +57,8 @@ pub(crate) struct Deferred {
     label: String,
     /// The file's display name.
     name: String,
-    /// The file's size when it is known (a save shows its estimate).
+    /// The file's size when it is known: an opened file's real size. A save shows none, since
+    /// only an estimate exists before the write and it can be several times the file on disk.
     bytes: Option<u64>,
     /// A save: [`saving_for`] reports it, and the close paths wait on it as
     /// they wait on a background save.
@@ -183,7 +184,7 @@ impl PhotocraftApp {
     /// Queue the save `write_document` decided to defer: the queued work runs
     /// the write the inline path takes, then what a background save's
     /// completion does, so the close paths waiting on it move on.
-    pub(crate) fn queue_deferred_save(&mut self, doc: DocId, path: String, settings: &ExportSettings, copy: bool, estimate: u64) {
+    pub(crate) fn queue_deferred_save(&mut self, doc: DocId, path: String, settings: &ExportSettings, copy: bool) {
         let settings = settings.clone();
         let label = if matches!(photocraft_engine::file_cmds::extension(&path).as_deref(), Some("psd" | "psb")) {
             tl!("Preparing PSD…")
@@ -194,7 +195,7 @@ impl PhotocraftApp {
         let work = Deferred {
             label,
             name: crate::file_open::display_name(&path),
-            bytes: Some(estimate),
+            bytes: None,
             save: Some(doc),
             queued_at: web_time::Instant::now(),
             run: Box::new(move |app, ctx| {
@@ -396,7 +397,7 @@ mod tests {
         app.run("layer.new.layer", json!({})).unwrap();
         let doc = app.session.active().unwrap().doc.id;
         assert!(!app.saving());
-        app.queue_deferred_save(doc, "deferred.psd".into(), &Default::default(), false, 64 * 1024 * 1024);
+        app.queue_deferred_save(doc, "deferred.psd".into(), &Default::default(), false);
         assert!(app.saving(), "a queued save counts as saving, as a worker's does");
         assert_eq!(queued(&app)[0].0, "Preparing PSD…");
         run_pass(&mut app, Default::default());
@@ -413,7 +414,7 @@ mod tests {
         let (mut app, _written) = app();
         app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
         let doc = app.session.active().unwrap().doc.id;
-        app.queue_deferred_save(doc, "input.psd".into(), &Default::default(), false, 64 * 1024 * 1024);
+        app.queue_deferred_save(doc, "input.psd".into(), &Default::default(), false);
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Key { key: egui::Key::B, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
         let tool_before = app.ui.tool;
@@ -506,7 +507,7 @@ mod tests {
         // event frames and nothing may start from the keys while it is.
         let doc = h.state().session.active().unwrap().doc.id;
         for n in 0..10 {
-            h.state_mut().queue_deferred_save(doc, format!("deferred-{n}.psd"), &Default::default(), false, 64 * 1024 * 1024);
+            h.state_mut().queue_deferred_save(doc, format!("deferred-{n}.psd"), &Default::default(), false);
         }
         assert!(h.state().saving(), "the large saves are queued");
         for event in ctrl_s() {
@@ -539,7 +540,7 @@ mod tests {
         let mut h = frames(app);
         let doc = h.state().session.active().unwrap().doc.id;
         for n in 0..10 {
-            h.state_mut().queue_deferred_save(doc, format!("deferred-{n}.psd"), &Default::default(), false, 64 * 1024 * 1024);
+            h.state_mut().queue_deferred_save(doc, format!("deferred-{n}.psd"), &Default::default(), false);
         }
         let tool_before = h.state().ui.tool;
         assert_ne!(tool_before, crate::state::Tool::Brush, "the test needs a tool the B key would change away from");
@@ -686,7 +687,7 @@ mod tests {
         h.hover_at(pointer);
         h.step();
         let doc = h.state().session.active().unwrap().doc.id;
-        h.state_mut().queue_deferred_save(doc, "ready.psd".into(), &Default::default(), false, 64 * 1024 * 1024);
+        h.state_mut().queue_deferred_save(doc, "ready.psd".into(), &Default::default(), false);
         hold_the_notice(h.state_mut());
         h.step();
         let visible = |h: &egui_kittest::Harness<Box<PhotocraftApp>>| {
@@ -769,6 +770,59 @@ mod tests {
         let _ = Role::ProgressIndicator;
     }
 
+    /// The labels the production notice ([`overlay`]) puts in its pass's accessibility tree.
+    fn notice_texts(app: Box<PhotocraftApp>) -> Vec<String> {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT as _, Queryable};
+        crate::theme::install_fonts(app.ctx());
+        crate::theme::apply(app.ctx(), &crate::theme::AppTheme::pro());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context(app.ctx().clone())
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_ui_state(|ui, app: &mut Box<PhotocraftApp>| overlay(app, ui), app);
+        h.run_steps(2);
+        h.query_all_by_role(Role::Label).map(|n| n.accesskit_node().label().unwrap_or_default().to_string()).collect()
+    }
+
+    /// A deferred save's notice names the file and no size: only an estimate exists before the
+    /// write, and it can be several times the file on disk. PSD, PSB and other formats alike.
+    #[test]
+    fn a_deferred_saves_notice_shows_the_file_name_and_no_size() {
+        for name in ["big.psd", "big.psb", "big.png", "big.tif"] {
+            let (mut app, _written) = app();
+            app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
+            let doc = app.session.active().unwrap().doc.id;
+            app.queue_deferred_save(doc, name.into(), &Default::default(), false);
+            let shown = notice_texts(app);
+            assert!(shown.iter().any(|t| t == name), "{name}: the file line is the bare name: {shown:?}");
+            assert!(!shown.iter().any(|t| t.contains("MB")), "{name}: no size is shown: {shown:?}");
+        }
+    }
+
+    /// A deferred open's notice keeps the input file's real size, in the decimal-MB convention.
+    #[test]
+    fn a_deferred_opens_notice_keeps_the_actual_input_size() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        queue_open(&mut app, "shirt-mockup.psd".into(), vec![0; 12_600_000], None, None, None);
+        let shown = notice_texts(app);
+        assert!(shown.iter().any(|t| t == "shirt-mockup.psd  (13 MB)"), "the real byte count, in MB: {shown:?}");
+    }
+
+    /// The filename-only notice stays up through the settling phase, after the work has run.
+    #[test]
+    fn a_saves_filename_only_notice_persists_through_settling() {
+        let (mut app, written) = app();
+        app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
+        let doc = app.session.active().unwrap().doc.id;
+        app.queue_deferred_save(doc, "settling.psd".into(), &Default::default(), false);
+        run_pass(&mut app, Default::default());
+        assert_eq!(*written.borrow(), ["settling.psd"], "the work ran");
+        assert!(queued(&app).is_empty() && owns_input(&app), "only settling remains");
+        let shown = notice_texts(app);
+        assert!(shown.iter().any(|t| t == "settling.psd"), "the settling notice names the file only: {shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("MB")), "no size while settling: {shown:?}");
+    }
+
     /// Queued work waits out the settle first: the notice is on screen before the
     /// block, whatever frame scheduling the browser does.
     #[test]
@@ -776,7 +830,7 @@ mod tests {
         let (mut app, written) = app();
         app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
         let doc = app.session.active().unwrap().doc.id;
-        app.queue_deferred_save(doc, "settled.psd".into(), &Default::default(), false, 64 * 1024 * 1024);
+        app.queue_deferred_save(doc, "settled.psd".into(), &Default::default(), false);
         let ctx = app.ctx().clone();
         crate::testing::run_ui(&ctx, Default::default(), |ui| tick_with(&mut app, ui.ctx(), std::time::Duration::from_secs(1)));
         assert_eq!(queued(&app).len(), 1, "the work waits while its settle is not up");
@@ -794,7 +848,7 @@ mod tests {
         app.run("layer.new.layer", json!({})).unwrap();
         let doc = app.session.active().unwrap().doc.id;
         app.services.write = Some(Box::new(|_, _| Err("disk full".into())));
-        app.queue_deferred_save(doc, "fails.psd".into(), &Default::default(), false, 64 * 1024 * 1024);
+        app.queue_deferred_save(doc, "fails.psd".into(), &Default::default(), false);
         run_pass(&mut app, Default::default());
         assert!(queued(&app).is_empty());
         assert!(app.ui.status.contains("Save failed"), "the failure is reported: {}", app.ui.status);
