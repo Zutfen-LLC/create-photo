@@ -770,6 +770,59 @@ mod tests {
         let _ = Role::ProgressIndicator;
     }
 
+    /// The labels the production notice ([`overlay`]) puts in its pass's accessibility tree.
+    fn notice_texts(app: Box<PhotocraftApp>) -> Vec<String> {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT as _, Queryable};
+        crate::theme::install_fonts(app.ctx());
+        crate::theme::apply(app.ctx(), &crate::theme::AppTheme::pro());
+        let mut h = egui_kittest::Harness::builder()
+            .with_context(app.ctx().clone())
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_ui_state(|ui, app: &mut Box<PhotocraftApp>| overlay(app, ui), app);
+        h.run_steps(2);
+        h.query_all_by_role(Role::Label).map(|n| n.accesskit_node().label().unwrap_or_default().to_string()).collect()
+    }
+
+    /// A deferred save's notice names the file and no size: only an estimate exists before the
+    /// write, and it can be several times the file on disk. PSD, PSB and other formats alike.
+    #[test]
+    fn a_deferred_saves_notice_shows_the_file_name_and_no_size() {
+        for name in ["big.psd", "big.psb", "big.png", "big.tif"] {
+            let (mut app, _written) = app();
+            app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
+            let doc = app.session.active().unwrap().doc.id;
+            app.queue_deferred_save(doc, name.into(), &Default::default(), false);
+            let shown = notice_texts(app);
+            assert!(shown.iter().any(|t| t == name), "{name}: the file line is the bare name: {shown:?}");
+            assert!(!shown.iter().any(|t| t.contains("MB")), "{name}: no size is shown: {shown:?}");
+        }
+    }
+
+    /// A deferred open's notice keeps the input file's real size, in the decimal-MB convention.
+    #[test]
+    fn a_deferred_opens_notice_keeps_the_actual_input_size() {
+        let mut app = PhotocraftApp::new(photocraft_engine::Session::new(), crate::Services::default());
+        queue_open(&mut app, "shirt-mockup.psd".into(), vec![0; 12_600_000], None, None, None);
+        let shown = notice_texts(app);
+        assert!(shown.iter().any(|t| t == "shirt-mockup.psd  (13 MB)"), "the real byte count, in MB: {shown:?}");
+    }
+
+    /// The filename-only notice stays up through the settling phase, after the work has run.
+    #[test]
+    fn a_saves_filename_only_notice_persists_through_settling() {
+        let (mut app, written) = app();
+        app.run("file.new", json!({ "width": 4, "height": 4, "name": "Untitled-1" })).unwrap();
+        let doc = app.session.active().unwrap().doc.id;
+        app.queue_deferred_save(doc, "settling.psd".into(), &Default::default(), false);
+        run_pass(&mut app, Default::default());
+        assert_eq!(*written.borrow(), ["settling.psd"], "the work ran");
+        assert!(queued(&app).is_empty() && owns_input(&app), "only settling remains");
+        let shown = notice_texts(app);
+        assert!(shown.iter().any(|t| t == "settling.psd"), "the settling notice names the file only: {shown:?}");
+        assert!(!shown.iter().any(|t| t.contains("MB")), "no size while settling: {shown:?}");
+    }
+
     /// Queued work waits out the settle first: the notice is on screen before the
     /// block, whatever frame scheduling the browser does.
     #[test]
