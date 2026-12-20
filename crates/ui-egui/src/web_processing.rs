@@ -189,6 +189,11 @@ impl PhotocraftApp {
         owns_input(self)
     }
 
+    /// A runtime paste already fired and will dispatch in the next logic pass.
+    pub fn has_pending_paste(&self) -> bool {
+        self.framework.fired.iter().any(|fired| fired.command.id.as_str() == "edit.paste")
+    }
+
     /// Queue the save `write_document` decided to defer: the queued work runs
     /// the write the inline path takes, then what a background save's
     /// completion does, so the close paths waiting on it move on.

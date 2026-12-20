@@ -120,6 +120,8 @@ pub(crate) struct ClipboardState {
     /// and injects one tap when the image is decoded, so the keydown that
     /// precedes the DOM event cannot paste a stale internal copy first.
     suppress_paste: bool,
+    // An unmatched DOM image arrived before its keyboard command.
+    capture_unclaimed: bool,
     /// Taps owed, one per satisfied action, each with its own image and
     /// originating document.
     pending_taps: VecDeque<PendingTap>,
@@ -169,6 +171,7 @@ impl ClipboardState {
         let old = self.generation;
         self.generation = self.generation.wrapping_add(1);
         self.actions.clear();
+        self.capture_unclaimed = false;
         self.generation_pasted = false;
         // Clipboard knowledge from the superseded generation is stale: a
         // text capture sets the flag again after this, in its own branch.
@@ -256,6 +259,7 @@ impl ClipboardState {
                 // beat the keydown's frame, or a browser-native paste):
                 // its own gesture and generation.
                 let generation = self.begin_generation();
+                self.capture_unclaimed = true;
                 self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
                 self.decode_in_flight = Some(generation);
                 self.known_empty = false;
@@ -366,6 +370,10 @@ impl ClipboardState {
         let probe = self.probe_flight();
         if self.any_in_flight() && !probe {
             let generation = self.generation;
+            // The running DOM decode already owns this key's action and event.
+            if from_keydown && self.decode_in_flight == Some(generation) && std::mem::take(&mut self.capture_unclaimed) {
+                return Claim::Queued(generation);
+            }
             let need = if from_keydown {
                 CompletionNeed::Event
             } else if self.read_in_flight == Some(generation) {
@@ -550,7 +558,12 @@ pub(crate) fn set_active_doc(state: &SharedClipboard, doc: Option<DocId>) {
 /// A pending tap is dropped when the document has switched or closed since
 /// its gesture began, or when focus has moved into a text field: the
 /// gesture's context is gone, and the next deliberate paste reads fresh.
-pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: bool, current_doc: Option<DocId>) {
+#[cfg(test)]
+fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: bool, current_doc: Option<DocId>) {
+    drain_frame(state, events, typing, current_doc, false);
+}
+
+fn drain_frame(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: bool, current_doc: Option<DocId>, pending: bool) {
     let (suppress, injected) = {
         let mut state = lock(state);
         let mut taps = 0;
@@ -574,7 +587,22 @@ pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui:
                 state.keydowns_pending = state.keydowns_pending.saturating_sub(taps);
             }
         }
-        (std::mem::take(&mut state.suppress_paste), taps)
+        // Keep suppression through empty frames while decoding, but no
+        // longer than the physical press (release_owed handles its mate).
+        let suppress = state.suppress_paste;
+        let pressed = events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command));
+        if typing || pressed || taps > 0 || !state.capture_unclaimed || state.decode_in_flight.is_none() {
+            state.suppress_paste = false;
+        }
+        if taps > 0 && state.decode_in_flight.is_none() {
+            // A fired keyboard command will consume the first armed image.
+            // Never inject its duplicate or absorb an unrelated menu read.
+            if pending && state.capture_unclaimed {
+                taps -= 1;
+            }
+            state.capture_unclaimed = false;
+        }
+        (suppress, taps)
     };
     // A press withheld in an earlier frame takes its release with it, and a
     // new unwithheld V press ends the wait: that gesture's release is its own.
@@ -617,7 +645,7 @@ pub(crate) fn drain_paste_events(state: &SharedClipboard, events: &mut Vec<egui:
 /// The bridge's whole per-frame step, run by the shell's raw-input hook before
 /// the app's own hook. `owned` is whether the web build's processing notice
 /// owns input this frame (`PhotocraftApp::owns_input`).
-pub(crate) fn pre_input(state: &SharedClipboard, owned: bool, typing: bool, current_doc: Option<DocId>, events: &mut Vec<egui::Event>) {
+pub(crate) fn pre_input(state: &SharedClipboard, pending: bool, owned: bool, typing: bool, current_doc: Option<DocId>, events: &mut Vec<egui::Event>) {
     set_active_doc(state, current_doc);
     if owned {
         // The app drops this frame's events after this hook; the gestures
@@ -650,8 +678,9 @@ pub(crate) fn pre_input(state: &SharedClipboard, owned: bool, typing: bool, curr
         events.iter().filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command)).count()
             as u64
     };
+    let pending_keyboard = pending && lock(state).keydowns_pending > 0;
     note_keydowns(state, keydowns);
-    drain_paste_events(state, events, typing, current_doc);
+    drain_frame(state, events, typing, current_doc, pending_keyboard);
 }
 
 /// The file name a clipboard image MIME type imports under, or `None` for a
@@ -935,7 +964,7 @@ mod tests {
     /// processing notice owns input. Returns the events the app would see.
     fn shell_frame(state: &SharedClipboard, owned: bool, events: Vec<egui::Event>) -> Vec<egui::Event> {
         let mut events = events;
-        pre_input(state, owned, false, None, &mut events);
+        pre_input(state, false, owned, false, None, &mut events);
         if owned {
             events.clear();
         }
@@ -967,7 +996,7 @@ mod tests {
     /// the events the app's shortcuts would see.
     fn through_app_keys(state: &SharedClipboard, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::Event> {
         let mut raw = egui::RawInput { events, ..Default::default() };
-        pre_input(state, false, false, None, &mut raw.events);
+        pre_input(state, false, false, false, None, &mut raw.events);
         photocraft_ui_egui::shortcuts::clipboard_keys(ctx, false, &mut raw, &mut || None);
         raw.events
     }
@@ -1038,7 +1067,7 @@ mod tests {
         let state = ClipboardState::new_shared();
         let ctx = egui::Context::default();
         let mut events = vec![command_v(true)];
-        pre_input(&state, true, false, None, &mut events);
+        pre_input(&state, false, true, false, None, &mut events);
         events.clear();
         let frame = through_app_keys(&state, &ctx, vec![command_v(false)]);
         assert_eq!(command_v_presses(&frame), 0, "the release of a discarded press pastes nothing");
@@ -1062,7 +1091,7 @@ mod tests {
         let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
         assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, vec![command_v(true)])), 0, "the press is withheld");
         let mut events = Vec::new();
-        pre_input(&state, true, false, None, &mut events);
+        pre_input(&state, false, true, false, None, &mut events);
         let frame = through_app_keys(&state, &ctx, vec![command_v(false)]);
         assert_eq!(command_v_presses(&frame), 0, "the owed release pastes nothing after the notice");
         assert!(!frame.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, .. })), "the release is withheld with its press");
@@ -1078,7 +1107,7 @@ mod tests {
         let state = ClipboardState::new_shared();
         let ctx = egui::Context::default();
         let mut events = vec![command_v(true), command_v(false)];
-        pre_input(&state, true, false, None, &mut events);
+        pre_input(&state, false, true, false, None, &mut events);
         events.clear();
         assert_eq!(command_v_presses(&through_app_keys(&state, &ctx, Vec::new())), 0, "a ready frame runs first");
         let generation = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
@@ -1183,7 +1212,7 @@ mod tests {
         let menu = claim_gen(&state);
         lock(&state).complete_image(menu, true, red(), None);
         let mut events = Vec::new();
-        pre_input(&state, false, false, None, &mut events);
+        pre_input(&state, false, false, false, None, &mut events);
         assert_eq!(events.len(), 2, "one tap for the one menu paste");
         assert_eq!(get_image(&state, &|| {}), Ok(Some(red())));
         assert_eq!(get_image(&state, &|| {}), Err(NOT_READY_MESSAGE.to_string()), "served once");
@@ -1206,7 +1235,7 @@ mod tests {
         assert_eq!(event, generation);
         lock(&state).complete_image(generation, false, blue(), None);
         let mut events = Vec::new();
-        pre_input(&state, false, false, None, &mut events);
+        pre_input(&state, false, false, false, None, &mut events);
         assert_eq!(events.len(), 2, "exactly one tap");
         assert_eq!(get_image(&state, &|| {}), Ok(Some(blue())), "the current clipboard, not the discarded one");
         assert!(!matches!(get_image(&state, &|| {}), Ok(Some(_))), "inserted exactly once");
@@ -1228,10 +1257,10 @@ mod tests {
         let stale = lock(&state).on_paste_event(Some("image/png"), None).expect("capture");
         lock(&state).complete_image(stale, false, red(), None);
         let mut events = vec![command_v(true)];
-        pre_input(&state, true, false, doc, &mut events);
+        pre_input(&state, false, true, false, doc, &mut events);
         events.clear();
         let mut events = Vec::new();
-        pre_input(&state, false, false, doc, &mut events);
+        pre_input(&state, false, false, false, doc, &mut events);
         assert!(events.is_empty(), "nothing is injected into the first ready frame");
         assert_eq!(layers(&app), before, "the notice-period gesture inserted nothing");
         // The first legitimate paste: the app's command reads the clipboard
@@ -1241,7 +1270,7 @@ mod tests {
         let generation = claim_gen(&state);
         lock(&state).complete_image(generation, true, decode_clipboard_image("image/png", PNG_2X2).expect("decode"), None);
         let mut events = Vec::new();
-        pre_input(&state, false, false, doc, &mut events);
+        pre_input(&state, false, false, false, doc, &mut events);
         assert_eq!(events.len(), 2, "one tap for the one paste");
         photocraft_ui_egui::menus::invoke(&mut app, &ctx, "edit.paste", serde_json::json!({})).expect("paste runs");
         assert_eq!(layers(&app), before + 1, "exactly one layer");
@@ -1901,5 +1930,70 @@ mod tests {
         assert_eq!((w, h), (2, 2));
         assert_eq!(px[7], 0, "transparency survives copy-out");
         assert_eq!(px[11], 128);
+    }
+
+    #[test]
+    fn already_claimed_event_does_not_suppress_the_next_chord() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        let generation = claim_keydown(&state);
+        assert_eq!(lock(&state).on_paste_event(Some("image/png"), None), Some(generation));
+        pre_input(&state, false, false, false, doc, &mut Vec::new());
+        let mut keys = vec![command_v(true), command_v(false)];
+        pre_input(&state, false, false, false, doc, &mut keys);
+        assert_eq!(keys.len(), 2, "the second gesture needs its own fallback command");
+    }
+
+    #[test]
+    fn capture_first_claims_do_not_consume_the_next_event() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        for pixel in [1, 2] {
+            let image = (1, 1, vec![pixel, 0, 0, 255]);
+            let generation = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+            note_keydowns(&state, 1);
+            assert!(matches!(lock(&state).claim_read(), Claim::Queued(g) if g == generation));
+            lock(&state).complete_image(generation, false, image.clone(), None);
+            let mut events = Vec::new();
+            pre_input(&state, false, false, false, doc, &mut events);
+            assert_eq!(events.len(), 2);
+            assert_eq!(get_image(&state, &|| panic!("unexpected read")), Ok(Some(image)));
+            assert!(lock(&state).awaiting_events.is_empty(), "the key's event already arrived");
+        }
+    }
+
+    #[test]
+    fn late_chord_on_injection_frame_is_not_a_second_tap() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+        pre_input(&state, false, false, false, doc, &mut Vec::new());
+        let image = (1, 1, vec![3, 0, 0, 255]);
+        lock(&state).complete_image(generation, false, image.clone(), None);
+        let mut events = vec![command_v(true), command_v(false)];
+        pre_input(&state, false, false, false, doc, &mut events);
+        assert_eq!(events.len(), 2, "only the injected pair");
+        assert_eq!(get_image(&state, &|| panic!("unexpected read")), Ok(Some(image)));
+        assert_eq!(lock(&state).keydowns_pending, 0);
+    }
+
+    #[test]
+    fn pending_keyboard_command_uses_capture_without_injection() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        let mut keys = vec![command_v(true), command_v(false)];
+        pre_input(&state, false, false, false, doc, &mut keys);
+        assert_eq!(keys.len(), 2);
+        let generation = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+        let image = (1, 1, vec![4, 0, 0, 255]);
+        lock(&state).complete_image(generation, false, image.clone(), None);
+        let mut events = Vec::new();
+        pre_input(&state, true, false, false, doc, &mut events);
+        assert!(events.is_empty(), "the previous frame already fired paste");
+        assert_eq!(get_image(&state, &|| panic!("unexpected read")), Ok(Some(image)));
+        assert_eq!(lock(&state).keydowns_pending, 0);
     }
 }

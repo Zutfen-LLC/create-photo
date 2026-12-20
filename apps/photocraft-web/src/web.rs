@@ -518,7 +518,7 @@ impl eframe::App for WebShell {
         // after a document switch is dropped at drain time.
         let current_doc = self.app.session.active().map(|st| st.doc.id);
         let typing = ctx.text_edit_focused() || self.app.ui.text_edit.is_some();
-        crate::web_clipboard::pre_input(&self.clipboard, self.app.owns_input(), typing, current_doc, &mut raw_input.events);
+        crate::web_clipboard::pre_input(&self.clipboard, self.app.has_pending_paste(), self.app.owns_input(), typing, current_doc, &mut raw_input.events);
         // A tap reaches eframe as Pointer Events and Touch Events: keep one press per tap, or the
         // twin press closes the menu the first one opened (#2095).
         photocraft_ui_egui::touch_twins::drop_twins(ctx, raw_input);
