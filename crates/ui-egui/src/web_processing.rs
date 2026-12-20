@@ -181,6 +181,19 @@ pub(crate) fn saving(app: &PhotocraftApp) -> bool {
 }
 
 impl PhotocraftApp {
+    /// Whether the web build's processing notice owns input this frame: deferred
+    /// work is queued or its settling passes are still running. The shell's
+    /// clipboard bridge discards paste gestures while this holds, because the
+    /// app drops the same frames' events (see [`owns_input`]).
+    pub fn owns_input(&self) -> bool {
+        owns_input(self)
+    }
+
+    /// A runtime paste already fired and will dispatch in the next logic pass.
+    pub fn has_pending_paste(&self) -> bool {
+        self.framework.fired.iter().any(|fired| fired.command.id.as_str() == "edit.paste")
+    }
+
     /// Queue the save `write_document` decided to defer: the queued work runs
     /// the write the inline path takes, then what a background save's
     /// completion does, so the close paths waiting on it move on.

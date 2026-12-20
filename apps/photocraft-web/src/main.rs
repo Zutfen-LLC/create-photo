@@ -33,6 +33,9 @@ mod web;
 #[cfg(any(target_arch = "wasm32", test))]
 mod web_keys;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_clipboard;
+
 #[cfg(target_arch = "wasm32")]
 fn main() {
     web::start();
