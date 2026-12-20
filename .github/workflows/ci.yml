@@ -1,6 +1,12 @@
 name: CI
 
-# Quality gates for every push to main and every pull request. The Linux and Windows tests run
+# Web-first CI (Zutfen-LLC/create#57, docs/ci-policy.md): Tier 1 (every PR/main) is the hosted
+# Linux gate, the heif-less codec variant and the path-aware web build; Tier 2 is the nightly
+# schedule below and explicit expanded dispatches. The Windows legs are Tier 3 desktop
+# qualification: they run only with the `full-ci` label or the `desktop` dispatch input, never
+# automatically on main. Main runs on GitHub-hosted runners unless the repository variable
+# CLUSTER_RUNNERS is exactly "true" (never set on this public fork: no private self-hosted fleet
+# for untrusted public jobs). The Linux and Windows tests run
 # through the suite's shared gate workflow in craft-common-actions (`cargo xtask ci`, split over the
 # gate's jobs); the test variant, web and fuzz jobs are PhotoCraft's own. Every night
 # the Linux gate alone runs a cold build: the safety net for the workspace crates it keeps between
@@ -17,6 +23,10 @@ on:
     inputs:
       full_sweep:
         description: "Run every testkit sweep case and every corpus file, as the nightly run does (runtime comparison and integration validation)"
+        type: boolean
+        default: false
+      desktop:
+        description: "Tier 3 on-demand: also run the Windows desktop gate leg (never automatic on main, #57)"
         type: boolean
         default: false
       color_range:
@@ -80,9 +90,10 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/git-sources.yml@main
 
-  # Whether the Windows legs and the web build run. main, manual runs and PRs labelled `full-ci`
-  # get both. Other PRs get Windows when they touch code whose behaviour differs by platform: the
-  # app shell, UI, text and fonts, GPU, pen input, native saves, build scripts or the lockfile.
+  # Whether the Windows legs and the web build run. Web-first (#57): the web build runs on main,
+  # manual runs and web-relevant PRs; the Windows desktop legs (Tier 3) run only on PRs labelled
+  # `full-ci` or manual runs with the `desktop` input, never automatically on main or PR paths.
+  # Other PRs get no Windows legs; the Linux gate still runs every shared-engine test.
   # Format changes must exercise the Windows-only publication barriers (#8034). macOS is tested
   # only by release.yml. `windows_gpu`: whether those Windows legs run photocraft-gpu's tests, which
   # render on WARP, the CPU Direct3D 12 rasterizer, and took half of the integration leg's test time.
@@ -118,11 +129,22 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          DESKTOP: ${{ inputs.desktop }}
         run: |
-          if [ "$EVENT" != pull_request ] || [ "$FULL" = true ]; then
+          if [ "$FULL" = true ] || [ "$DESKTOP" = true ]; then
             {
               echo "windows=true"
               echo "windows_gpu=true"
+              echo "windows_skip="
+              echo "linux_skip="
+              echo "web=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT" != pull_request ]; then
+            {
+              echo "windows=false"
+              echo "windows_gpu=false"
               echo "windows_skip="
               echo "linux_skip="
               echo "web=true"
@@ -138,16 +160,11 @@ jobs:
           else
             echo "web=false" >> "$GITHUB_OUTPUT"
           fi
-          if git diff --name-only "$BASE" HEAD | grep -Eq '^(apps/|crates/(ui-egui|text|gpu|tablet|heif|format)/|Cargo\.lock$|craft-i18n\.rev$|(.*/)?build\.rs$|\.cargo/config\.toml$|\.config/nextest\.toml$|\.config/ci-test-times\.tsv$|xtask/|scripts/ci-test-shard\.sh$|\.github/workflows/ci\.yml$)'; then
-            echo "windows=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "windows=false" >> "$GITHUB_OUTPUT"
-          fi
-          gpu=$(python3 scripts/ci-windows-gpu-tests.py "$BASE")
-          echo "windows_gpu=$gpu" >> "$GITHUB_OUTPUT"
-          if [ "$gpu" = false ]; then
-            echo "::notice::photocraft-gpu's tests are skipped on Windows: this pull request changes nothing they are built from (the Linux gate still runs them)."
-          fi
+          # Tier 3 (#57): no automatic Windows legs on pull requests. Add the `full-ci` label
+          # for on-demand Windows desktop qualification; the Linux gate runs the shared tests.
+          echo "windows=false" >> "$GITHUB_OUTPUT"
+          echo "windows_gpu=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::Windows desktop legs are on-demand only (add the full-ci label); the Linux gate runs the shared-engine tests."
           linux_skip=$(python3 scripts/ci-windows-gpu-tests.py --skip-linux "$BASE")
           echo "linux_skip=$linux_skip" >> "$GITHUB_OUTPUT"
           if [ -n "$linux_skip" ]; then
@@ -182,10 +199,10 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && '["artcraft-k8s-main"]' || '["ubuntu-24.04"]' }}
+      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && '["artcraft-k8s-main"]' || '["ubuntu-24.04"]' }}
       # On the cluster runners sccache uses the shared cluster cache, which main runs fill for
       # every app; PR runs on hosted runners can't reach it, so they leave it off.
-      sccache: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+      sccache: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' }}
       # egui/winit/rfd.
       packages: >-
         libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
@@ -364,7 +381,7 @@ jobs:
     timeout-minutes: 60
     name: test (without heif)
     # The gate's runner: its cache entry is keyed on the OS.
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-24.04' }}
     env:
       # The gate sets these; rust-cache hashes CARGO_* and RUST* variables into its key.
       CARGO_INCREMENTAL: 0
@@ -423,7 +440,7 @@ jobs:
     # PRs run it only when web-relevant files change (see `platforms`); main always does.
     needs: [platforms, turn]
     if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && needs.platforms.outputs.web == 'true' }}
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     env:
       # Match release.yml so PR results reflect what would actually ship.
       TRUNK_VERSION: 0.21.14
@@ -490,7 +507,7 @@ jobs:
     name: fuzz (${{ matrix.target.crate }}/${{ matrix.target.name }})
     # Placeholder: manual trigger only until a nightly schedule is enabled.
     if: github.event_name == 'workflow_dispatch' && inputs.fuzz
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     env:
       # cargo-fuzz needs nightly; the checkout's rust-toolchain.toml would pick the pinned release.
       RUSTUP_TOOLCHAIN: nightly
@@ -547,7 +564,7 @@ jobs:
 
   color-range-performance:
     if: inputs.color_range == true
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       RAYON_NUM_THREADS: "4"
@@ -580,11 +597,12 @@ jobs:
         if: always()
         with:
           name: color-range-performance
+          retention-days: 7
           path: color-range-perf.txt
 
   selection-morphology:
     if: inputs.selection_morphology == true
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       RAYON_NUM_THREADS: "4"
@@ -621,6 +639,7 @@ jobs:
         if: always()
         with:
           name: selection-morphology-performance
+          retention-days: 7
           path: selection-morphology-perf.txt
 
   selection-morphology-quick-perf:
@@ -657,13 +676,14 @@ jobs:
         if: always()
         with:
           name: selection-morphology-quick-perf
+          retention-days: 7
           path: |
             target/perf/*.json
             target/perf/summary.md
 
   selection-combining:
     if: inputs.selection_combining == true
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       RAYON_NUM_THREADS: "4"
@@ -690,11 +710,12 @@ jobs:
         if: always()
         with:
           name: selection-combining-performance
+          retention-days: 7
           path: selection-combining-perf.txt
 
   brush-tip:
     if: inputs.brush_tip == true
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-24.04' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       RAYON_NUM_THREADS: "4"
@@ -739,10 +760,11 @@ jobs:
         if: always()
         with:
           name: brush-tip-performance
+          retention-days: 7
           path: brush-tip.txt
   dry-mixer:
     if: inputs.dry_mixer == true
-    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     timeout-minutes: 90
     env:
       RAYON_NUM_THREADS: "4"
@@ -805,6 +827,7 @@ jobs:
         if: always()
         with:
           name: dry-mixer-performance
+          retention-days: 7
           path: dry-mixer-perf.txt
 
   # After the nightly cold run passes, a warning (annotation and job summary) says when a newer stable

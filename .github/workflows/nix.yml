@@ -2,12 +2,10 @@
 # when Cargo.lock gains something nix/package.nix can't vendor, and nothing else would notice.
 name: Nix
 
+# Tier 3 desktop qualification (#57): on demand only, never automatic. The flake evaluation
+# still runs in Tier 2's nightly orbits only if a maintainer dispatches it; PRs changing the
+# lockfile are covered by the Tier 1 Linux gate and the wasm check.
 on:
-  push:
-    branches: [main]
-    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", ".github/workflows/nix.yml"]
-  pull_request:
-    paths: ["flake.nix", "flake.lock", "nix/**", "Cargo.lock", ".github/workflows/nix.yml"]
   workflow_dispatch:
 
 permissions:

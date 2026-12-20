@@ -1,12 +1,10 @@
 name: Release
 
+# SUSPENDED automatic distribution on Zutfen forks (#57): no nightly dry-run schedule and no
+# push-to-release builds. The preserved manual paths are workflow_dispatch (with its inputs)
+# and the published-release Flatpak step below; either needs separate maintainer authorization
+# for a future desktop release. See docs/ci-policy.md.
 on:
-  # A nightly dry run on main: every release build except macOS, nothing signed or released
-  # (craft-common-actions release.yml `dry-run`). Finds release-only breakage before release day.
-  schedule:
-    - cron: "28 2 * * *"
-  push:
-    branches: [release]
   # Publishing the draft (in the UI) pushes its staged Flatpak OCI images: nothing reaches
   # ghcr.io/storytold/photocraft, and stable-<arch> does not move, while the release is a draft.
   # published fires for every publication of a draft, prereleases included; released also fires

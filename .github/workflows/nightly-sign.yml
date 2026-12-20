@@ -1,6 +1,7 @@
 name: PhotoCraft release-ref nightly signer
 
-# Enabled for supervised manual dispatch on the dedicated nightly-signer branch, which only ever
+# SUSPENDED on Zutfen forks (#57): the job's repository/branch guards skip it here; a future
+# desktop release needs separate authorization. Enabled (upstream) for supervised manual dispatch on the dedicated nightly-signer branch, which only ever
 # fast-forwards to reviewed main commits (never the stable release branch).
 # A reusable callee does not change context; this must be a real top-level signer-branch dispatch.
 on:
