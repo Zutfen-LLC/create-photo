@@ -514,7 +514,7 @@ class TrustedSourcePreparation(unittest.TestCase):
         self.assertTrue(literal_off("false && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')"))
 
     def test_nightly_workflow_triggers_and_schedule(self):
-        for name, expected in (("nightly.yml", ["  schedule:", "  workflow_dispatch:"]),
+        for name, expected in (("nightly.yml", ["  workflow_dispatch:"]),
                                ("nightly-dispatch.yml", ["  workflow_run:"]),
                                ("nightly-sign.yml", ["  workflow_dispatch:"])):
             source = (ROOT / ".github/workflows" / name).read_text()
@@ -524,8 +524,9 @@ class TrustedSourcePreparation(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertEqual(triggers, expected, "schedule/activation needs explicit review")
                 if name == "nightly.yml":
+                    # Suspended on Zutfen forks (#57): no automated nightly schedule.
                     crons = re.findall(r"(?m)^    - cron: '([^']+)'$", events)
-                    self.assertEqual(crons, ["0 5 * * *"], "nightly schedule must run once daily at 05:00 UTC")
+                    self.assertEqual(crons, [], "nightly publication is suspended on this fork; a schedule needs explicit review")
 
     def test_signer_serialization_contract_is_enforced(self):
         assert_nightly_serialization((ROOT / ".github/workflows/nightly-sign.yml").read_text())
