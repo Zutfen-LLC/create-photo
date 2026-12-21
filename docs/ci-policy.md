@@ -115,3 +115,5 @@ No new cross-run compiled WASM or optimized artifact cache is introduced.
 `ci-qualification.yml` is generated from the allowlisted `ci.yml` jobs with
 read-only permissions and PR-only triggers. After changing those jobs, run
 `python3 scripts/ci-generate-pr-workflow.py`; both verdict paths check for drift.
+
+Qualification-only docs control (docs); do not merge this probe.
