@@ -1,17 +1,11 @@
 name: Release
 
-# SUSPENDED automatic distribution on Zutfen forks (#57): no nightly dry-run schedule and no
-# push-to-release builds. The preserved manual paths are workflow_dispatch (with its inputs)
-# and the published-release Flatpak step below; either needs separate maintainer authorization
-# for a future desktop release. See docs/ci-policy.md.
+# SUSPENDED native distribution on Zutfen forks (#57): this workflow never runs automatically
+# — no schedule, no push-to-release builds, and no release-event publishing (the published-
+# release Flatpak OCI step below is dispatch-only via its input). The workflow definition is
+# preserved dormant for a future maintainer-authorized standalone desktop release; dispatching
+# it here needs that same authorization. See docs/ci-policy.md.
 on:
-  # Publishing the draft (in the UI) pushes its staged Flatpak OCI images: nothing reaches
-  # ghcr.io/storytold/photocraft, and stable-<arch> does not move, while the release is a draft.
-  # published fires for every publication of a draft, prereleases included; released also fires
-  # when a prerelease is promoted. For a stable draft both fire: the concurrency group below runs
-  # the second after the first, and it re-pushes the same digests.
-  release:
-    types: [published, released]
   workflow_dispatch:
     inputs:
       version:
@@ -19,7 +13,7 @@ on:
         type: string
         default: ""
       flatpak-oci-tag:
-        description: "Only push the staged Flatpak OCI images of this published release, e.g. v0.2.0 (empty: build)"
+        description: "Only push the staged Flatpak OCI images of this published release, e.g. v0.2.0 (empty: build; suspended on this fork, #57)"
         type: string
         default: ""
 
@@ -34,18 +28,19 @@ concurrency:
 jobs:
   # Regenerates contributors/contributors.json for the release commit; every build bundles it.
   credits:
-    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    if: inputs.flatpak-oci-tag == ''
     permissions:
       contents: read
       pull-requests: read
     uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@main
   release:
     needs: credits
-    if: github.event_name != 'release' && inputs.flatpak-oci-tag == ''
+    if: inputs.flatpak-oci-tag == ''
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
-      dry-run: ${{ github.event_name == 'schedule' }}
+      # No scheduled dry runs on this fork (#57): dispatch is the only entry.
+      dry-run: false
       # Build and sign the Flatpak OCI layout, but push it only from the flatpak-oci job below.
       stage-flatpak-oci: true
       app-name: photocraft
@@ -79,11 +74,12 @@ jobs:
       LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
       ARTCRAFT_SERVICES_DISPATCH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}
   flatpak-oci:
-    if: github.event_name == 'release' || inputs.flatpak-oci-tag != ''
+    # Dispatch-only (#57): publishing a GitHub release must not trigger OCI pushes here.
+    if: inputs.flatpak-oci-tag != ''
     permissions:
       contents: read
       packages: write
       actions: read
     uses: storytold/craft-common-actions/.github/workflows/publish-flatpak-oci.yml@main
     with:
-      tag: ${{ github.event.release.tag_name || inputs.flatpak-oci-tag }}
+      tag: ${{ inputs.flatpak-oci-tag }}

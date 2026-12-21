@@ -151,15 +151,20 @@ jobs:
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The browser build (a fat-LTO wasm build) runs only when something it compiles or
-          # packages changed: the web app and its packaging, crate sources and manifests (the web
-          # build compiles nearly every crate), the workspace manifests, the craft-i18n pin and this
-          # workflow.
-          if git diff --name-only "$BASE" HEAD | grep -Eq '^(apps/photocraft-web(-boot)?/|packaging/web/|packaging/env\.sh$|crates/[^/]+/(src/|Cargo\.toml$|build\.rs$)|Cargo\.(toml|lock)$|craft-i18n\.rev$|rust-toolchain(\.toml)?$|\.github/workflows/ci\.yml$)'; then
-            echo "web=true" >> "$GITHUB_OUTPUT"
+          # Conservative web selection (#57): the browser build (a fat-LTO wasm build) compiles
+          # nearly every crate, so uncertainty selects it: unknown paths, dependency or lockfile
+          # changes, a failed diff and an empty diff all run the web build. web=false only when
+          # every changed file is documentation (root .md files, docs/ or book/).
+          web=true
+          if changed=$(git diff --name-only "$BASE" HEAD); then
+            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Ev '^([^/]+\.md|(docs|book)/)' | grep -q .; then
+              web=false
+              echo "::notice::documentation-only change; web build skipped (the Tier 1 gate still runs)"
+            fi
           else
-            echo "web=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::changed-file selection failed; running the web build anyway"
           fi
+          echo "web=$web" >> "$GITHUB_OUTPUT"
           # Tier 3 (#57): no automatic Windows legs on pull requests. Add the `full-ci` label
           # for on-demand Windows desktop qualification; the Linux gate runs the shared tests.
           echo "windows=false" >> "$GITHUB_OUTPUT"
@@ -237,7 +242,7 @@ jobs:
       # fmt, egui-fork, clippy, layers, panel-commands, scorecard, the wasm32 check and the
       # missing-translations report (`cargo xtask ci lint`, xtask/src/main.rs), and the CI scripts'
       # own tests.
-      lint-command: python3 scripts/test-ci-gpu-lavapipe.py && python3 scripts/test-ci-windows-gpu-tests.py && python3 scripts/test-ci-test-times.py && python3 scripts/test-ci-toolchain-bump.py && python3 scripts/test-ci-clear-rolling-cache.py && cargo xtask ci lint
+      lint-command: python3 scripts/test-ci-gpu-lavapipe.py && python3 scripts/test-ci-windows-gpu-tests.py && python3 scripts/test-ci-test-times.py && python3 scripts/test-ci-toolchain-bump.py && python3 scripts/test-ci-clear-rolling-cache.py && python3 scripts/test-ci-web-first-aggregate.py && cargo xtask ci lint
       archive-command: cargo xtask-gate archive --gpu-shard
       after-archive-command: cargo xtask-gate doctest
       test-shards: 4
@@ -439,7 +444,9 @@ jobs:
     name: web build and wasm size gate
     # PRs run it only when web-relevant files change (see `platforms`); main always does.
     needs: [platforms, turn]
-    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && needs.platforms.outputs.web == 'true' }}
+    # platforms skipped (schedule, unrelated label) keeps the web leg skipped; a platforms
+    # failure widens coverage instead (selection uncertainty selects web, #57).
+    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && (needs.platforms.outputs.web == 'true' || needs.platforms.result == 'failure') }}
     runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     env:
       # Match release.yml so PR results reflect what would actually ship.
@@ -859,3 +866,33 @@ jobs:
           msg="Rust $version is the newest stable release; rust-toolchain.toml pins an older one. Change its channel in a pull request to move."
           echo "::warning title=Newer Rust release::$msg"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+
+  # Stable web-first aggregate (#57): the Tier 1 required-check candidate. Passes only when
+  # every applicable leg succeeded; missing, failed, cancelled or unexpectedly skipped
+  # required legs fail it (scripts/ci-web-first-aggregate.py, tested in the lint leg).
+  # Its `if` mirrors the gate job's, so unrelated label events neither run it nor pass it.
+  web-first:
+    name: web-first aggregate
+    needs: [gate, platforms, test-without-heif, web, git-sources]
+    if: ${{ !cancelled() && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Tier 1 legs
+        env:
+          GATE_RESULT: ${{ needs.gate.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+          HEIF_RESULT: ${{ needs.test-without-heif.result }}
+          PLATFORMS_RESULT: ${{ needs.platforms.result }}
+          PLATFORMS_WEB: ${{ needs.platforms.outputs.web }}
+          LINUX_SKIP: ${{ needs.platforms.outputs.linux_skip }}
+          GIT_SOURCES_RESULT: ${{ needs.git-sources.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: python3 scripts/ci-web-first-aggregate.py

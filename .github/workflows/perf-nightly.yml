@@ -1,7 +1,9 @@
 name: Perf (nightly)
 
 # The performance scorecard (#221): `cargo xtask perf` on a fixed macOS runner (Apple silicon,
-# Metal), every night and on demand. It never runs on pull requests, so it can't block one.
+# Metal). Native macOS perf is Tier 3 on this fork (#57): explicit dispatch only, never
+# scheduled (the ci.yml nightly cold build is the Tier 2 schedule). It never runs on pull
+# requests, so it can't block one.
 # It fails when an enforced budget in perf/budgets.toml breaks or a scenario's p50 regresses
 # more than 15 % against perf/baseline.json from the same machine class (other classes are
 # never compared; a baseline built from several runs is judged against its highest p50). The
@@ -13,8 +15,6 @@ name: Perf (nightly)
 # runner is never idle) and commit perf/baseline.json and docs/scorecard.md in a PR.
 
 on:
-  schedule:
-    - cron: "23 3 * * *"
   workflow_dispatch:
     inputs:
       quick:
@@ -94,7 +94,7 @@ jobs:
             target/perf/*.json
             target/perf/summary.md
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 7
 
       - name: Upload baseline
         if: always() && inputs.update_baseline
@@ -103,4 +103,4 @@ jobs:
           name: perf-baseline
           path: perf/baseline.json
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 7
