@@ -131,24 +131,13 @@ jobs:
           FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           DESKTOP: ${{ inputs.desktop }}
         run: |
+          emit() { printf '%s\n' "$@" >> "$GITHUB_OUTPUT"; }
           if [ "$FULL" = true ] || [ "$DESKTOP" = true ]; then
-            {
-              echo "windows=true"
-              echo "windows_gpu=true"
-              echo "windows_skip="
-              echo "linux_skip="
-              echo "web=true"
-            } >> "$GITHUB_OUTPUT"
+            emit "windows=true" "windows_gpu=true" "windows_skip=" "linux_skip=" "web=true"
             exit 0
           fi
           if [ "$EVENT" != pull_request ]; then
-            {
-              echo "windows=false"
-              echo "windows_gpu=false"
-              echo "windows_skip="
-              echo "linux_skip="
-              echo "web=true"
-            } >> "$GITHUB_OUTPUT"
+            emit "windows=false" "windows_gpu=false" "windows_skip=" "linux_skip=" "web=true"
             exit 0
           fi
           # Conservative web selection (#57): the browser build (a fat-LTO wasm build) compiles
@@ -164,19 +153,19 @@ jobs:
           else
             echo "::notice::changed-file selection failed; running the web build anyway"
           fi
-          echo "web=$web" >> "$GITHUB_OUTPUT"
+          emit "web=$web"
           # Tier 3 (#57): no automatic Windows legs on pull requests. Add the `full-ci` label
           # for on-demand Windows desktop qualification; the Linux gate runs the shared tests.
-          echo "windows=false" >> "$GITHUB_OUTPUT"
-          echo "windows_gpu=false" >> "$GITHUB_OUTPUT"
+          emit "windows=false"
+          emit "windows_gpu=false"
           echo "::notice::Windows desktop legs are on-demand only (add the full-ci label); the Linux gate runs the shared-engine tests."
           linux_skip=$(python3 scripts/ci-windows-gpu-tests.py --skip-linux "$BASE")
-          echo "linux_skip=$linux_skip" >> "$GITHUB_OUTPUT"
+          emit "linux_skip=$linux_skip"
           if [ -n "$linux_skip" ]; then
             echo "::notice::Tests of packages the pull request does not reach are skipped on Linux (main runs them all): $linux_skip"
           fi
           skip=$(python3 scripts/ci-windows-gpu-tests.py --skip-neutral "$BASE")
-          echo "windows_skip=$skip" >> "$GITHUB_OUTPUT"
+          emit "windows_skip=$skip"
           if [ -n "$skip" ]; then
             echo "::notice::Tests of platform-neutral packages the pull request does not reach are skipped on Windows (the Linux gate still runs them): $skip"
           fi
