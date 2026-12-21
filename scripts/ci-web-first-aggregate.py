@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed ready/main or extended verdict. Draft fast feedback is informational.
 
-Reads job results from the environment (wired in ci.yml's `web-first aggregate` job):
+Reads job results from the environment (wired in the event-specific workflow's aggregate job):
   GATE_RESULT, WEB_RESULT, HEIF_RESULT, PLATFORMS_RESULT, PLATFORMS_WEB,
   LINUX_SKIP, GIT_SOURCES_RESULT, EVENT_NAME
 

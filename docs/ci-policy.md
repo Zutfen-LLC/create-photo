@@ -11,9 +11,9 @@ never be set here (no private self-hosted fleet for untrusted public jobs).
 
 | Lane | Trigger | Scope and check |
 |---|---|---|
-| Draft fast feedback (2–5 min objective) | Draft opened, synchronized, reopened or converted back to draft; `ci.yml` dispatch with `fast_feedback=true` | PR-wide Git scope, focused selector/aggregate/workflow tests, and Rust fmt unless the change is audited prose or CI logic only. `fast feedback (informational)` is not merge qualification. The required-name PR verdict deliberately fails on a draft instead of ending `skipped`. Other governance workflows retain their existing triggers. |
-| Merge qualification (10–15 min objective) | Ready opened, synchronized, reopened or marked ready, including transitions without changing the head; `main` pushes | Native gate and applicable optimized web package. `web-first aggregate` requires the tested PR merge ref to have the event's exact head/base, and validates both against the live open, ready PR before crediting the prerequisite jobs. |
-| Extended / release qualification | Schedule, or dispatch `ci.yml` on an explicitly approved exact candidate ref with `cold_full=true` | Full Linux gate, cold native and WASM compilation (no target-cache restore), optimized font-equipped package, size/integrity. Dispatch without `cold_full` runs full coverage but permits the normal build cache; it is not a cold release witness. Both use `extended CI aggregate`, never the PR check name. No publishing. |
+| Draft fast feedback (2–5 min objective) | Draft opened, synchronized, reopened or converted back to draft; `ci.yml` dispatch with `fast_feedback=true` | Exact-integration Git scope and selector/aggregate/workflow regressions. CI changes run workflow lint. Supported localized native changes run focused Cargo library tests; localized web source may run a bounded wasm32 check; web inputs also run static packaging/subpath checks. Shared or unmodeled inputs explicitly defer unsupported coverage. Rust fmt remains in the applicable paths. `fast feedback (informational)` is not merge qualification. The required-name PR verdict deliberately fails on a draft instead of ending `skipped`. Other governance workflows retain their existing triggers. |
+| Merge qualification (10–15 min objective) | Ready opened, synchronized, reopened or marked ready, including transitions without changing the head; `main` pushes | Native gate and applicable optimized web package. `ci-qualification.yml` alone publishes the literal `web-first aggregate` for PR events. It checks all applicable job results, the tested checkout, its exact merge parents and the live open/ready PR. Main stays in `ci.yml` with its existing workflow ID and prerequisite job names; main and extended checks use `extended CI aggregate`, which cannot qualify a PR. The applicable optimized ZIP is verified with pinned fonts/notices and booted under a representative subpath in Chrome. |
+| Extended / release qualification | Schedule, or dispatch `ci.yml` on an explicitly approved exact candidate ref with `cold_full=true` | Full Linux gate, cold native and WASM compilation (no target-cache restore), optimized font-equipped package, size/integrity. Dispatch without `cold_full` runs full coverage but permits the normal build cache; it is not a cold release witness. The schedule and manual runs use `extended CI aggregate`, never the PR check name. No publishing. |
 | Desktop (on demand, unchanged) | Explicit on-demand only | Windows gate leg in `ci.yml` (dispatch `ci.yml` with `desktop: true`); `nightly-macos.yml`, `freebsd.yml`, `nix.yml`, `windows-arm64.yml`, `perf-nightly.yml` (native macOS perf) by `workflow_dispatch` (`gh workflow run <file>`). No schedules, no push/PR paths. |
 
 A ready PR and a main push still use the inherited native archive/build, lint and test jobs.
@@ -101,3 +101,17 @@ No compiled or optimized output cache was added. Draft routing avoids those buil
 ready and cold/full targets still depend on the measured native and WASM bottlenecks. No standalone
 browser interaction test is claimed by package generation. Compare exact-head hosted timings and
 package evidence in the review before treating either lane as qualified.
+
+### Qualification boundaries
+
+`converted_to_draft` supersedes a PR run even when its source SHA is unchanged.
+Historical checks remain accessible; neither a historical green check nor an
+informational success is evidence that a current revision is open and ready.
+Provider check updates are asynchronous. No ruleset or branch protection is
+configured by this workflow change. An informational timeout explicitly defers
+that compile/test leg to ready qualification; it is not a passing build claim.
+No new cross-run compiled WASM or optimized artifact cache is introduced.
+
+`ci-qualification.yml` is generated from the allowlisted `ci.yml` jobs with
+read-only permissions and PR-only triggers. After changing those jobs, run
+`python3 scripts/ci-generate-pr-workflow.py`; both verdict paths check for drift.

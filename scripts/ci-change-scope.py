@@ -50,7 +50,7 @@ def classify(*streams):
     return "full"
 
 
-def select(base, head):
+def pr_streams(base, head):
     if not all(SHA.fullmatch(value) for value in (base, head)):
         raise ValueError("missing or malformed PR revision")
     parents = git("rev-list", "--parents", "-n1", "HEAD").decode("ascii").split()
@@ -64,7 +64,11 @@ def select(base, head):
     integration_diff = git(*args, base, "HEAD", "--")
     if not (pr_diff and integration_diff):
         raise ValueError("empty PR or integration diff")
-    return classify(pr_diff, integration_diff)
+    return pr_diff, integration_diff
+
+
+def select(base, head):
+    return classify(*pr_streams(base, head))
 
 
 def main():
