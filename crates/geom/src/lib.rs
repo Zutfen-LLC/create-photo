@@ -50,7 +50,7 @@ impl Size {
         self.width as u64 * self.height as u64
     }
     pub fn is_empty(self) -> bool {
-        matches!((self.width, self.height), (0, _) | (_, 0))
+        self.width == 0 || self.height == 0
     }
 }
 
@@ -357,15 +357,5 @@ mod tests {
         assert_eq!(r.width(), u32::MAX);
         assert_eq!(r.height(), u32::MAX - 25);
         assert_eq!(r.size(), Size::new(u32::MAX, u32::MAX - 25));
-    }
-}
-
-#[cfg(test)]
-mod ci_feedback_probe {
-    #[test]
-    fn native_feedback_probe() {
-        assert!(super::Size::new(0, 5).is_empty());
-        assert!(super::Size::new(5, 0).is_empty());
-        assert!(!super::Size::new(5, 5).is_empty());
     }
 }

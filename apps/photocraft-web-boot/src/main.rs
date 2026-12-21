@@ -52,7 +52,7 @@ enum Payload {
 
 /// Enough leading bytes to tell the payloads apart.
 #[cfg(any(target_arch = "wasm32", test))]
-const HEAD: usize = 4;
+const HEAD: usize = b"\0asm".len();
 
 /// What a download starting with `head` (at least `HEAD` bytes, or all there were) holds, or
 /// `None` when it is neither, such as a web page or nothing at all.
