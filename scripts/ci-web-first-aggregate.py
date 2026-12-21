@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Web-first aggregate gate (#57): fail unless every applicable Tier 1 leg succeeded.
+"""Fail-closed ready/main or extended verdict. Draft fast feedback is informational.
 
 Reads job results from the environment (wired in ci.yml's `web-first aggregate` job):
   GATE_RESULT, WEB_RESULT, HEIF_RESULT, PLATFORMS_RESULT, PLATFORMS_WEB,
   LINUX_SKIP, GIT_SOURCES_RESULT, EVENT_NAME
 
-Only successful selection with valid outputs can authorize a docs-only
+Only successful selection with valid outputs can authorize an audited docs/CI-logic-only
 web skip. A failed selector must widen coverage, not excuse missing legs.
-Photo schedules explicitly skip the selector, web, HEIF and git-sources.
+Photo schedules explicitly skip HEIF and git-sources, not optimized web packaging.
 """
 import os
 import re
@@ -24,9 +24,33 @@ def evaluate(env):
     linux_skip = env.get("LINUX_SKIP") or ""
     git_sources = env.get("GIT_SOURCES_RESULT")
     schedule = event == "schedule"
-    schedule_without_selector = schedule and platforms == "skipped"
+
+    if event == "workflow_dispatch" and env.get("FAST_DISPATCH") == "true":
+        # This run has a distinct, non-required check name. Never credit a partial heavy run.
+        heavy = [gate, web] + [heif]
+        if platforms == "success" and env.get("FAST_RESULT") == "success" and all(
+                result == "skipped" for result in heavy):
+            return []
+        return ["informational dispatch failed or has unexpected heavy jobs"]
+    if event == "pull_request":
+        if env.get("PR_ACTION") not in {"opened", "synchronize", "reopened", "ready_for_review"}:
+            return ["this PR activity cannot qualify a merge"]
+        if env.get("PR_DRAFT") != "false":
+            return ["draft fast feedback is not merge qualification"]
+        if env.get("LIVE_PR_RESULT") != "success":
+            return ["missing or stale exact PR qualification"]
+    elif event not in {"push", "schedule", "workflow_dispatch"}:
+        return ["unrecognized qualification event"]
 
     problems = []
+    if env.get("FAST_RESULT") != "skipped":
+        problems.append("full qualification must not use the informational job")
+    scope = env.get("SCOPE")
+    expected_web = {"docs": "false", "ci-logic": "false", "native": "true", "web": "true", "full": "true"}
+    if platforms == "success" and (scope not in expected_web or expected_web[scope] != platforms_web):
+        problems.append("missing or contradictory selector scope")
+    if platforms == "success" and event != "pull_request" and scope != "full":
+        problems.append("non-PR qualification must use full scope")
     if gate != "success":
         problems.append(f"gate leg must succeed (result: {gate or 'missing'})")
 
@@ -43,11 +67,10 @@ def evaluate(env):
                 event != "pull_request" or not re.fullmatch(rf"{package}(?: {package})*", linux_skip)):
             problems.append(f"invalid selector Linux exclusion output for {event!r}: {linux_skip!r}")
             valid_selection = False
-    elif platforms != "failure" and not schedule_without_selector:
+    elif platforms != "failure":
         problems.append(f"selector unexpectedly {platforms or 'missing'}")
 
     web_skip_ok = valid_selection and platforms_web == "false"
-    web_skip_ok = web_skip_ok or schedule_without_selector
     if web != "success" and not (web == "skipped" and web_skip_ok):
         problems.append(f"web leg unexpectedly {web or 'missing'}")
 
@@ -70,7 +93,7 @@ def main():
         for problem in problems:
             print(f"::error::web-first aggregate: {problem}")
         return 1
-    print("web-first aggregate: all applicable Tier 1 legs succeeded")
+    print("web-first aggregate: all applicable checks succeeded")
     return 0
 
 
