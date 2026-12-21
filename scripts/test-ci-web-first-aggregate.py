@@ -106,6 +106,14 @@ class TestWebFirstAggregate(unittest.TestCase):
         self.assertEqual(
             evaluate(HEIF_RESULT="skipped", LINUX_SKIP="photocraft-io photocraft-text"), [])
 
+    def test_linux_exclusions_are_pr_only(self):
+        for event in ("push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertTrue(evaluate(EVENT_NAME=event, HEIF_RESULT="skipped",
+                                         LINUX_SKIP="photocraft-io"))
+                self.assertTrue(evaluate(EVENT_NAME=event, LINUX_SKIP="photocraft"))
+                self.assertEqual(evaluate(EVENT_NAME=event, LINUX_SKIP="none"), [])
+
     def test_heif_skipped_unexpectedly_fails(self):
         self.assertTrue(evaluate(HEIF_RESULT="skipped"))
 

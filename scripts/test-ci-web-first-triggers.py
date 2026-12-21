@@ -31,11 +31,11 @@ class WorkflowTriggers(unittest.TestCase):
         job_id = re.search(r'(?m)^  ([\w-]+):\n(?:    #.*\n)*    name: web-first aggregate$', ci)
         self.assertIsNotNone(job_id)
         aggregate = block(ci, job_id[1], 2)
-        self.assertRegex(aggregate, r'(?m)^    if: \$\{\{ always\(\) \}\}$')
-        self.assertRegex(aggregate, r'(?m)^      - name: Check Tier 1 legs\n        if: \$\{\{ always\(\) \}\}$')
-        self.assertRegex(aggregate, r'(?m)^      - name: Reject cancelled validation\n'
-                                    r'        if: \$\{\{ cancelled\(\) \}\}$')
-        self.assertRegex(aggregate, r'(?m)^          exit 1$')
+        # A status function overrides implicit success(), so dependency failures/skips
+        # reach the evaluator. GitHub cancels this check on a workflow cancellation.
+        self.assertRegex(aggregate, r'(?m)^    if: \$\{\{ !cancelled\(\) \}\}$')
+        self.assertRegex(aggregate, r'(?m)^      - name: Check Tier 1 legs\n        env:$')
+        self.assertIn('run: python3 scripts/ci-web-first-aggregate.py', aggregate)
 
     def test_native_release_needs_explicit_authorization(self):
         release = (WORKFLOWS / 'release.yml').read_text()

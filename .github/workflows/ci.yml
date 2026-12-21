@@ -211,7 +211,7 @@ jobs:
         PHOTOCRAFT_NO_PRINT=1
         LPDEST=photocraft-no-such-printer
         CARGO_PROFILE_TEST_STRIP=symbols
-        PHOTOCRAFT_CI_EXCLUDE=${{ needs.platforms.result == 'success' && needs.platforms.outputs.linux_skip != 'none' && needs.platforms.outputs.linux_skip || '' }}
+        PHOTOCRAFT_CI_EXCLUDE=${{ github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.linux_skip != 'none' && needs.platforms.outputs.linux_skip || '' }}
         PHOTOCRAFT_CORPUS_TESTS=1
         RAYON_NUM_THREADS=4
       timeout-minutes: 100
@@ -366,7 +366,7 @@ jobs:
   # Main pushes and dispatches have no Linux exclusions, so they always run it.
   test-without-heif:
     needs: [turn, platforms]
-    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && !(needs.platforms.result == 'success' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
+    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && !(github.event_name == 'pull_request' && needs.platforms.result == 'success' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
     timeout-minutes: 60
     name: test (without heif)
     # The gate's runner: its cache entry is keyed on the OS.
@@ -858,8 +858,9 @@ jobs:
   web-first:
     name: web-first aggregate
     needs: [gate, platforms, test-without-heif, web, git-sources]
-    # A skipped job can satisfy a required check; always evaluate dependency results.
-    if: ${{ always() }}
+    # Override implicit success() to evaluate dependency failures/skips, but let
+    # GitHub cancel this check (rather than continue with always()).
+    if: ${{ !cancelled() }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -871,7 +872,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Check Tier 1 legs
-        if: ${{ always() }}
         env:
           GATE_RESULT: ${{ needs.gate.result }}
           WEB_RESULT: ${{ needs.web.result }}
@@ -882,8 +882,3 @@ jobs:
           GIT_SOURCES_RESULT: ${{ needs.git-sources.result }}
           EVENT_NAME: ${{ github.event_name }}
         run: python3 scripts/ci-web-first-aggregate.py
-      - name: Reject cancelled validation
-        if: ${{ cancelled() }}
-        run: |
-          echo '::error::web-first validation was cancelled'
-          exit 1

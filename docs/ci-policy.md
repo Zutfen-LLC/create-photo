@@ -19,12 +19,13 @@ Path selection widens for unknown/shared/dependency paths or if the diff cannot 
 Only a successful selector with valid outputs can authorize a documentation-only web skip on a
 PR. A selector failure is allowed only when the required widened coverage succeeds: Linux gate
 and web package, plus the HEIF-less codec leg off schedule. A valid Linux exclusion can skip the
-HEIF-less leg only when it names `photocraft-io`; `none` means no exclusions. The nightly schedule
+HEIF-less leg only on a PR and only when it names `photocraft-io`; `none` means no exclusions. The nightly schedule
 explicitly skips selection, web packaging, HEIF-less tests and git-sources; the Linux gate
 (including its wasm32 check) remains required. Missing results, cancellation and unexpected skips are not a pass.
 
-The `web-first aggregate` job evaluates dependency results even after failures/skips, and
-rejects cancellation inside the check rather than conditionally skipping the required job.
+The `web-first aggregate` job uses `!cancelled()` as its only job condition. It evaluates
+failed/skipped dependencies without implicit `success()` filtering; a cancelled workflow
+cancels the check instead of letting an `always()` verdict continue.
 GitHub can treat a conditionally skipped job as passing for merge protection; PR label changes
 are therefore not CI triggers. Use explicit dispatch on the intended ref instead of `full-ci`:
 `gh workflow run ci.yml --ref <branch> -f full_sweep=true` for the extended sweep, or
