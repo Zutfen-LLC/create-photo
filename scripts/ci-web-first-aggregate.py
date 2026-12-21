@@ -3,7 +3,7 @@
 
 Reads job results from the environment (wired in ci.yml's `web-first aggregate` job):
   GATE_RESULT, WEB_RESULT, HEIF_RESULT, PLATFORMS_RESULT, PLATFORMS_WEB,
-  LINUX_SKIP, GIT_SOURCES_RESULT, EVENT_NAME, RUN_CANCELLED
+  LINUX_SKIP, GIT_SOURCES_RESULT, EVENT_NAME
 
 Only successful selection with valid outputs can authorize a docs-only
 web skip. A failed selector must widen coverage, not excuse missing legs.
@@ -27,8 +27,6 @@ def evaluate(env):
     schedule_without_selector = schedule and platforms == "skipped"
 
     problems = []
-    if env.get("RUN_CANCELLED") != "false":
-        problems.append("workflow is cancelled or cancellation status is missing/invalid")
     if gate != "success":
         problems.append(f"gate leg must succeed (result: {gate or 'missing'})")
 
@@ -65,7 +63,7 @@ def main():
     env = dict(os.environ)
     problems = evaluate(env)
     for key in ("GATE_RESULT", "WEB_RESULT", "HEIF_RESULT", "PLATFORMS_RESULT",
-                "PLATFORMS_WEB", "LINUX_SKIP", "GIT_SOURCES_RESULT", "EVENT_NAME", "RUN_CANCELLED"):
+                "PLATFORMS_WEB", "LINUX_SKIP", "GIT_SOURCES_RESULT", "EVENT_NAME"):
         print(f"{key}={env.get(key, '')}")
     if problems:
         for problem in problems:

@@ -18,7 +18,6 @@ GOOD = {
     "LINUX_SKIP": "none",
     "GIT_SOURCES_RESULT": "success",
     "EVENT_NAME": "pull_request",
-    "RUN_CANCELLED": "false",
 }
 
 
@@ -65,11 +64,6 @@ class TestWebFirstAggregate(unittest.TestCase):
         for event in ("push", "workflow_dispatch", "schedule", ""):
             with self.subTest(event=event):
                 self.assertTrue(evaluate(EVENT_NAME=event, WEB_RESULT="skipped", PLATFORMS_WEB="false"))
-
-    def test_cancelled_run_cannot_pass_even_with_green_legs(self):
-        for state in ("true", ""):
-            with self.subTest(state=state):
-                self.assertTrue(evaluate(RUN_CANCELLED=state))
 
     def test_success_requires_valid_linux_skip_output(self):
         for output in ("", "bad package", "photocraft-io;", "none photocraft-io"):

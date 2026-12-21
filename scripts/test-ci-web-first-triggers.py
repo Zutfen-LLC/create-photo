@@ -33,7 +33,9 @@ class WorkflowTriggers(unittest.TestCase):
         aggregate = block(ci, job_id[1], 2)
         self.assertRegex(aggregate, r'(?m)^    if: \$\{\{ always\(\) \}\}$')
         self.assertRegex(aggregate, r'(?m)^      - name: Check Tier 1 legs\n        if: \$\{\{ always\(\) \}\}$')
-        self.assertIn("RUN_CANCELLED: ${{ cancelled() && 'true' || 'false' }}", aggregate)
+        self.assertRegex(aggregate, r'(?m)^      - name: Reject cancelled validation\n'
+                                    r'        if: \$\{\{ cancelled\(\) \}\}$')
+        self.assertRegex(aggregate, r'(?m)^          exit 1$')
 
     def test_native_release_needs_explicit_authorization(self):
         release = (WORKFLOWS / 'release.yml').read_text()

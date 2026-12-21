@@ -873,7 +873,6 @@ jobs:
       - name: Check Tier 1 legs
         if: ${{ always() }}
         env:
-          RUN_CANCELLED: ${{ cancelled() && 'true' || 'false' }}
           GATE_RESULT: ${{ needs.gate.result }}
           WEB_RESULT: ${{ needs.web.result }}
           HEIF_RESULT: ${{ needs.test-without-heif.result }}
@@ -882,9 +881,9 @@ jobs:
           LINUX_SKIP: ${{ needs.platforms.outputs.linux_skip }}
           GIT_SOURCES_RESULT: ${{ needs.git-sources.result }}
           EVENT_NAME: ${{ github.event_name }}
+        run: python3 scripts/ci-web-first-aggregate.py
+      - name: Reject cancelled validation
+        if: ${{ cancelled() }}
         run: |
-          if [ "$RUN_CANCELLED" != false ]; then
-            echo '::error::web-first validation was cancelled'
-            exit 1
-          fi
-          python3 scripts/ci-web-first-aggregate.py
+          echo '::error::web-first validation was cancelled'
+          exit 1
