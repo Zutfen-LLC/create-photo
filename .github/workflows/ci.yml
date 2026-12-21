@@ -1,0 +1,47 @@
+name: Required-check cancellation probe
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Wait before or inside the aggregate
+        type: choice
+        options: [dependency, verdict]
+        required: true
+permissions:
+  contents: read
+jobs:
+  dependency:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: sleep 240
+        if: inputs.phase == 'dependency'
+      - run: echo 'dependency complete'
+  conditional:
+    name: probe conditional aggregate
+    needs: dependency
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: sleep 240
+      - run: test "$RESULT" = success
+        env:
+          RESULT: ${{ needs.dependency.result }}
+  always:
+    name: probe always aggregate
+    needs: dependency
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: |
+          if [ "$PHASE" = verdict ]; then sleep 90; fi
+          test "$RESULT" = success
+        if: ${{ always() }}
+        env:
+          RESULT: ${{ needs.dependency.result }}
+          PHASE: ${{ inputs.phase }}
+      - name: Reject cancellation
+        if: ${{ cancelled() }}
+        run: exit 1
