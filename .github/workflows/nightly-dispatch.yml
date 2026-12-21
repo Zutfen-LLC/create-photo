@@ -1,6 +1,7 @@
 name: Dispatch release-ref nightly
 
 # Transport only, never authorization. No checkout, payload parsing or release environment.
+# SUSPENDED on Zutfen forks (#57): the job's storytold/photocraft repository guard skips it here.
 on:
   workflow_run:
     workflows: [PhotoCraft unsigned nightly]

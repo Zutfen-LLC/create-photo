@@ -1,11 +1,16 @@
 name: PhotoCraft release-ref nightly signer
 
-# Enabled for supervised manual dispatch on the dedicated nightly-signer branch, which only ever
+# SUSPENDED on Zutfen forks (#57): the job's repository/branch guards skip it here; a future
+# desktop release needs separate authorization. Enabled (upstream) for supervised manual dispatch on the dedicated nightly-signer branch, which only ever
 # fast-forwards to reviewed main commits (never the stable release branch).
 # A reusable callee does not change context; this must be a real top-level signer-branch dispatch.
 on:
   workflow_dispatch:
     inputs:
+      authorize_native_release:
+        description: "Explicitly authorize this native release operation (also requires NATIVE_RELEASE_ENABLED=true)"
+        type: boolean
+        default: false
       producer_run_id:
         description: Exact untrusted producer Actions run ID
         required: true
@@ -28,6 +33,7 @@ jobs:
     if: >-
       github.repository == 'storytold/photocraft' &&
       github.event_name == 'workflow_dispatch' &&
+      vars.NATIVE_RELEASE_ENABLED == 'true' && inputs.authorize_native_release &&
       github.ref == 'refs/heads/nightly-signer' && github.ref_type == 'branch'
     permissions:
       contents: write

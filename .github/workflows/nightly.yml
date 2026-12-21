@@ -1,9 +1,9 @@
 name: PhotoCraft unsigned nightly
 
-# Automated scheduled nightly builds at 05:00 UTC plus manual runs by the reviewed manual actors.
+# SUSPENDED on Zutfen forks (#57): no automated nightly publication. The job below is also
+# repository-guarded to storytold/photocraft, so runs here are skipped; dispatch remains the
+# preserved upstream path and requires separate maintainer authorization for this fork.
 on:
-  schedule:
-    - cron: '0 5 * * *'
   workflow_dispatch:
 
 permissions:
