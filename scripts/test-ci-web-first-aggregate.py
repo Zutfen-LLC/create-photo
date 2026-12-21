@@ -109,7 +109,11 @@ class TestWebFirstAggregate(unittest.TestCase):
 
     def test_heif_skipped_by_selection_passes(self):
         self.assertEqual(
-            evaluate(HEIF_RESULT="skipped", LINUX_SKIP="photocraft-io photocraft-text"), [])
+            evaluate(SCOPE="native", HEIF_RESULT="skipped", LINUX_SKIP="photocraft-io photocraft-text"), [])
+
+    def test_non_native_scope_cannot_skip_linux_packages(self):
+        self.assertTrue(evaluate(SCOPE="full", LINUX_SKIP="photocraft-io", HEIF_RESULT="skipped"))
+        self.assertTrue(evaluate(SCOPE="full", LINUX_SKIP="photocraft-io"))
 
     def test_linux_exclusions_are_pr_only(self):
         for event in ("push", "workflow_dispatch"):

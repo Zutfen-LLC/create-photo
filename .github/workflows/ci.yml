@@ -213,7 +213,7 @@ jobs:
         PHOTOCRAFT_NO_PRINT=1
         LPDEST=photocraft-no-such-printer
         CARGO_PROFILE_TEST_STRIP=symbols
-        PHOTOCRAFT_CI_EXCLUDE=${{ github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.linux_skip != 'none' && needs.platforms.outputs.linux_skip || '' }}
+        PHOTOCRAFT_CI_EXCLUDE=${{ github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.scope == 'native' && needs.platforms.outputs.linux_skip != 'none' && needs.platforms.outputs.linux_skip || '' }}
         PHOTOCRAFT_CORPUS_TESTS=1
         RAYON_NUM_THREADS=4
       timeout-minutes: 100
@@ -368,7 +368,7 @@ jobs:
   # Main pushes and dispatches have no Linux exclusions, so they always run it.
   test-without-heif:
     needs: [turn, platforms]
-    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && inputs.fast_feedback)) && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && !(github.event_name == 'pull_request' && needs.platforms.result == 'success' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
+    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && inputs.fast_feedback)) && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && !(github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.scope == 'native' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
     timeout-minutes: 60
     name: test (without heif)
     # The gate's runner: its cache entry is keyed on the OS.
@@ -938,6 +938,7 @@ jobs:
           persist-credentials: false
       - name: Check live PR identity
         id: live-pr
+        shell: bash
         if: github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft'
         env:
           GH_TOKEN: ${{ github.token }}

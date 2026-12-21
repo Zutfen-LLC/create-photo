@@ -63,8 +63,8 @@ def evaluate(env):
             valid_selection = False
         # `none` is an explicit empty exclusion list; an absent output is not valid.
         package = r"(?:photocraft(?:-[a-z0-9-]+)?|xtask)"
-        if linux_skip != "none" and (
-                event != "pull_request" or not re.fullmatch(rf"{package}(?: {package})*", linux_skip)):
+        if linux_skip != "none" and (event != "pull_request" or scope != "native" or
+                                      not re.fullmatch(rf"{package}(?: {package})*", linux_skip)):
             problems.append(f"invalid selector Linux exclusion output for {event!r}: {linux_skip!r}")
             valid_selection = False
     elif platforms != "failure":
