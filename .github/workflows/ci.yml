@@ -3,8 +3,8 @@ name: CI
 # Web-first CI (Zutfen-LLC/create#57, docs/ci-policy.md): Tier 1 (every PR/main) is the hosted
 # Linux gate, the heif-less codec variant and the path-aware web build; Tier 2 is the nightly
 # schedule below and explicit expanded dispatches. The Windows legs are Tier 3 desktop
-# qualification: they run only with the `full-ci` label or the `desktop` dispatch input, never
-# automatically on main. Main runs on GitHub-hosted runners unless the repository variable
+# qualification: they run only with the `desktop` dispatch input, never automatically on main or PRs.
+# Main runs on GitHub-hosted runners unless the repository variable
 # CLUSTER_RUNNERS is exactly "true" (never set on this public fork: no private self-hosted fleet
 # for untrusted public jobs). The Linux and Windows tests run
 # through the suite's shared gate workflow in craft-common-actions (`cargo xtask ci`, split over the
@@ -17,8 +17,7 @@ on:
   schedule:
     - cron: "11 3 * * *"
   pull_request:
-    # `labeled` so that adding `full-ci` to an open PR starts a run with Windows in it.
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       full_sweep:
@@ -76,23 +75,21 @@ env:
   PHOTOCRAFT_NO_PRINT: "1"
   LPDEST: photocraft-no-such-printer
 
-# A newer push to a PR branch cancels its older run. Every push to main gets a run of its own that
-# is never cancelled, so each state of main is checked to the end. Adding any label but `full-ci`
-# gets a group of its own, so it neither runs anything nor cancels a run.
+# PR updates cancel older commits for that PR. Main, schedules and dispatches have independent runs.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Git dependencies come from github.com/storytold, and Cargo.lock is complete and up to date.
   git-sources:
-    if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci')
+    if: github.event_name != 'schedule'
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/git-sources.yml@main
 
   # Whether the Windows legs and the web build run. Web-first (#57): the web build runs on main,
-  # manual runs and web-relevant PRs; the Windows desktop legs (Tier 3) run only on PRs labelled
-  # `full-ci` or manual runs with the `desktop` input, never automatically on main or PR paths.
+  # manual runs and web-relevant PRs; the Windows desktop legs (Tier 3) run only on manual
+  # runs with the `desktop` input, never automatically on main or PR paths.
   # Other PRs get no Windows legs; the Linux gate still runs every shared-engine test.
   # Format changes must exercise the Windows-only publication barriers (#8034). macOS is tested
   # only by release.yml. `windows_gpu`: whether those Windows legs run photocraft-gpu's tests, which
@@ -101,11 +98,11 @@ jobs:
   # package manifest, or a file outside the workspace packages other than documentation
   # (scripts/ci-windows-gpu-tests.py, #15247); the Linux gate runs them on every pull request, and main runs them on Windows too.
   # `linux_skip`: the packages the Linux gate leaves out of its test build because nothing a pull request changes
-  # reaches them (same rule, every package but photocraft-gpu); empty on main, the nightly run and `full-ci`.
+  # reaches them (same rule, every package but photocraft-gpu); none on main, the nightly run and dispatch.
   # `windows_skip`: the platform-neutral packages whose Windows tests a pull request skips because nothing it
-  # changes reaches them (same script); empty on main and `full-ci`.
+  # changes reaches them (same script); empty on main and dispatch.
   platforms:
-    if: github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci')
+    if: github.event_name != 'schedule'
     timeout-minutes: 10
     name: select platforms
     runs-on: ubuntu-24.04
@@ -128,16 +125,15 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-          FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           DESKTOP: ${{ inputs.desktop }}
         run: |
           emit() { printf '%s\n' "$@" >> "$GITHUB_OUTPUT"; }
-          if [ "$FULL" = true ] || [ "$DESKTOP" = true ]; then
-            emit "windows=true" "windows_gpu=true" "windows_skip=" "linux_skip=" "web=true"
+          if [ "$EVENT" = workflow_dispatch ] && [ "$DESKTOP" = true ]; then
+            emit "windows=true" "windows_gpu=true" "windows_skip=" "linux_skip=none" "web=true"
             exit 0
           fi
           if [ "$EVENT" != pull_request ]; then
-            emit "windows=false" "windows_gpu=false" "windows_skip=" "linux_skip=" "web=true"
+            emit "windows=false" "windows_gpu=false" "windows_skip=" "linux_skip=none" "web=true"
             exit 0
           fi
           # Conservative web selection (#57): the browser build (a fat-LTO wasm build) compiles
@@ -154,13 +150,12 @@ jobs:
             echo "::notice::changed-file selection failed; running the web build anyway"
           fi
           emit "web=$web"
-          # Tier 3 (#57): no automatic Windows legs on pull requests. Add the `full-ci` label
-          # for on-demand Windows desktop qualification; the Linux gate runs the shared tests.
+          # Tier 3 (#57): use desktop dispatch for Windows qualification.
           emit "windows=false"
           emit "windows_gpu=false"
-          echo "::notice::Windows desktop legs are on-demand only (add the full-ci label); the Linux gate runs the shared-engine tests."
+          echo "::notice::Windows desktop legs are on-demand only (dispatch with desktop=true); the Linux gate runs the shared-engine tests."
           linux_skip=$(python3 scripts/ci-windows-gpu-tests.py --skip-linux "$BASE")
-          emit "linux_skip=$linux_skip"
+          emit "linux_skip=${linux_skip:-none}"
           if [ -n "$linux_skip" ]; then
             echo "::notice::Tests of packages the pull request does not reach are skipped on Linux (main runs them all): $linux_skip"
           fi
@@ -189,7 +184,7 @@ jobs:
     # `platforms` is skipped on the nightly run, which tests everything. When it fails, its outputs
     # are empty (`linux_skip` included), so the gate still runs and tests everything.
     needs: platforms
-    if: ${{ !cancelled() && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    if: ${{ !cancelled() }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -216,7 +211,7 @@ jobs:
         PHOTOCRAFT_NO_PRINT=1
         LPDEST=photocraft-no-such-printer
         CARGO_PROFILE_TEST_STRIP=symbols
-        PHOTOCRAFT_CI_EXCLUDE=${{ needs.platforms.outputs.linux_skip }}
+        PHOTOCRAFT_CI_EXCLUDE=${{ needs.platforms.result == 'success' && needs.platforms.outputs.linux_skip != 'none' && needs.platforms.outputs.linux_skip || '' }}
         PHOTOCRAFT_CORPUS_TESTS=1
         RAYON_NUM_THREADS=4
       timeout-minutes: 100
@@ -231,7 +226,7 @@ jobs:
       # fmt, egui-fork, clippy, layers, panel-commands, scorecard, the wasm32 check and the
       # missing-translations report (`cargo xtask ci lint`, xtask/src/main.rs), and the CI scripts'
       # own tests.
-      lint-command: python3 scripts/test-ci-gpu-lavapipe.py && python3 scripts/test-ci-windows-gpu-tests.py && python3 scripts/test-ci-test-times.py && python3 scripts/test-ci-toolchain-bump.py && python3 scripts/test-ci-clear-rolling-cache.py && python3 scripts/test-ci-web-first-aggregate.py && cargo xtask ci lint
+      lint-command: python3 scripts/test-ci-gpu-lavapipe.py && python3 scripts/test-ci-windows-gpu-tests.py && python3 scripts/test-ci-test-times.py && python3 scripts/test-ci-toolchain-bump.py && python3 scripts/test-ci-clear-rolling-cache.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && cargo xtask ci lint
       archive-command: cargo xtask-gate archive --gpu-shard
       after-archive-command: cargo xtask-gate doctest
       test-shards: 4
@@ -368,10 +363,10 @@ jobs:
   # Runs photocraft-io's tests without heif. A pull request runs it only when its changes reach
   # photocraft-io: when select platforms put photocraft-io in linux_skip, the job is skipped, just as
   # the Linux gate skips photocraft-io's tests. If select platforms did not succeed, it runs.
-  # Pushes to main and full-ci have an empty linux_skip, so they always run it.
+  # Main pushes and dispatches have no Linux exclusions, so they always run it.
   test-without-heif:
     needs: [turn, platforms]
-    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && !(needs.platforms.result == 'success' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
+    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && !(needs.platforms.result == 'success' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
     timeout-minutes: 60
     name: test (without heif)
     # The gate's runner: its cache entry is keyed on the OS.
@@ -863,7 +858,8 @@ jobs:
   web-first:
     name: web-first aggregate
     needs: [gate, platforms, test-without-heif, web, git-sources]
-    if: ${{ !cancelled() && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') }}
+    # A skipped job can satisfy a required check; always evaluate dependency results.
+    if: ${{ always() }}
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
@@ -875,7 +871,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Check Tier 1 legs
+        if: ${{ always() }}
         env:
+          RUN_CANCELLED: ${{ cancelled() && 'true' || 'false' }}
           GATE_RESULT: ${{ needs.gate.result }}
           WEB_RESULT: ${{ needs.web.result }}
           HEIF_RESULT: ${{ needs.test-without-heif.result }}
@@ -884,4 +882,9 @@ jobs:
           LINUX_SKIP: ${{ needs.platforms.outputs.linux_skip }}
           GIT_SOURCES_RESULT: ${{ needs.git-sources.result }}
           EVENT_NAME: ${{ github.event_name }}
-        run: python3 scripts/ci-web-first-aggregate.py
+        run: |
+          if [ "$RUN_CANCELLED" != false ]; then
+            echo '::error::web-first validation was cancelled'
+            exit 1
+          fi
+          python3 scripts/ci-web-first-aggregate.py

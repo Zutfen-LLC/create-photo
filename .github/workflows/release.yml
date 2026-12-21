@@ -4,10 +4,14 @@ name: Release
 # — no schedule, no push-to-release builds, and no release-event publishing (the published-
 # release Flatpak OCI step below is dispatch-only via its input). The workflow definition is
 # preserved dormant for a future maintainer-authorized standalone desktop release; dispatching
-# it here needs that same authorization. See docs/ci-policy.md.
+# it here needs repository authorization and explicit run opt-in. See docs/ci-policy.md.
 on:
   workflow_dispatch:
     inputs:
+      authorize_native_release:
+        description: "Explicitly authorize this native release operation (also requires NATIVE_RELEASE_ENABLED=true)"
+        type: boolean
+        default: false
       version:
         description: "Version override for a test run, e.g. 0.2.0-rc.1 (empty: Cargo.toml)"
         type: string
@@ -28,14 +32,14 @@ concurrency:
 jobs:
   # Regenerates contributors/contributors.json for the release commit; every build bundles it.
   credits:
-    if: inputs.flatpak-oci-tag == ''
+    if: vars.NATIVE_RELEASE_ENABLED == 'true' && inputs.authorize_native_release && inputs.flatpak-oci-tag == ''
     permissions:
       contents: read
       pull-requests: read
     uses: storytold/craft-common-actions/.github/workflows/refresh-contributors.yml@main
   release:
     needs: credits
-    if: inputs.flatpak-oci-tag == ''
+    if: vars.NATIVE_RELEASE_ENABLED == 'true' && inputs.authorize_native_release && inputs.flatpak-oci-tag == ''
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
@@ -75,7 +79,7 @@ jobs:
       ARTCRAFT_SERVICES_DISPATCH_TOKEN: ${{ secrets.ARTCRAFT_SERVICES_DISPATCH_TOKEN }}
   flatpak-oci:
     # Dispatch-only (#57): publishing a GitHub release must not trigger OCI pushes here.
-    if: inputs.flatpak-oci-tag != ''
+    if: vars.NATIVE_RELEASE_ENABLED == 'true' && inputs.authorize_native_release && inputs.flatpak-oci-tag != ''
     permissions:
       contents: read
       packages: write

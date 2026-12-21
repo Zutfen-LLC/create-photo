@@ -13,34 +13,40 @@ never be set here (no private self-hosted fleet for untrusted public jobs).
 |---|---|---|
 | 1 — Web-first PR/main | Every PR and main push | Hosted Linux gate (`gate`): fmt/lint/layers, wasm32 check, doctests, dependency-aware test shards, corpus samples, GPU lavapipe shard; `test (without heif)` when the change reaches `photocraft-io`; conservative `web` build + wasm size gate (`packaging/web/package.sh`); `web-first aggregate` check over the applicable legs. Governance: docs, house-rules, ast-grep, packaging-lint, SonarCloud. |
 | 2 — Extended | Nightly schedule (`ci.yml` 03:11 UTC cold build + full sweep) or explicit `workflow_dispatch` inputs (`full_sweep`, fuzz, perf comparisons) | Full Linux suite, every corpus file, fuzz targets, performance comparisons with exact-output checks. |
-| 3 — Native desktop | Explicit on-demand only | Windows gate leg in `ci.yml` (add the `full-ci` label to a PR, or dispatch `ci.yml` with `desktop: true`); `nightly-macos.yml`, `freebsd.yml`, `nix.yml`, `windows-arm64.yml`, `perf-nightly.yml` (native macOS perf) by `workflow_dispatch` (`gh workflow run <file>`). No schedules, no push/PR paths. |
+| 3 — Native desktop | Explicit on-demand only | Windows gate leg in `ci.yml` (dispatch `ci.yml` with `desktop: true`); `nightly-macos.yml`, `freebsd.yml`, `nix.yml`, `windows-arm64.yml`, `perf-nightly.yml` (native macOS perf) by `workflow_dispatch` (`gh workflow run <file>`). No schedules, no push/PR paths. |
 
-Path selection fails safe, conservatively: unknown paths, dependency/lockfile changes, a failed
-or empty diff all select the web build; `web` is skipped only when every changed file is
-documentation (root `.md`, `docs/`, `book/`). If `select platforms` itself fails, its outputs
-are empty, the Linux gate tests everything, `test (without heif)` runs and the web leg runs
-too. The `web-first aggregate` job (last in `ci.yml`) passes only when every applicable leg
-succeeded — a missing, failed, cancelled or unexpectedly skipped gate/web/heif leg fails it
-(`scripts/ci-web-first-aggregate.py`, unit-tested in the lint leg). Unrelated label events
-run none of it: their concurrency group is separate and the gate/web/aggregate conditions
-require the `full-ci` label or a non-label event.
+Path selection widens for unknown/shared/dependency paths or if the diff cannot be determined.
+Only a successful selector with valid outputs can authorize a documentation-only web skip on a
+PR. A selector failure is allowed only when the required widened coverage succeeds: Linux gate
+and web package, plus the HEIF-less codec leg off schedule. A valid Linux exclusion can skip the
+HEIF-less leg only when it names `photocraft-io`; `none` means no exclusions. The nightly schedule
+explicitly skips selection, web packaging, HEIF-less tests and git-sources; the Linux gate
+(including its wasm32 check) remains required. Missing results, cancellation and unexpected skips are not a pass.
+
+The `web-first aggregate` job evaluates dependency results even after failures/skips, and
+rejects cancellation inside the check rather than conditionally skipping the required job.
+GitHub can treat a conditionally skipped job as passing for merge protection; PR label changes
+are therefore not CI triggers. Use explicit dispatch on the intended ref instead of `full-ci`:
+`gh workflow run ci.yml --ref <branch> -f full_sweep=true` for the extended sweep, or
+`gh workflow run ci.yml --ref <branch> -f desktop=true` for the Windows gate.
 
 ## Suspended distribution
 
 No automatic native release, nightly publication, signing, notarization or upstream service
 notification runs on this fork:
 
-- `release.yml`: dispatch-only. No schedule, no push-to-`release` builds, and no
-  release-event trigger — publishing a GitHub release here cannot start the Flatpak OCI
-  publishing step (also dispatch-only via its `flatpak-oci-tag` input). Needs separate
-  maintainer authorization for a future desktop release.
-- `nightly.yml`: schedule removed; the job is also repository-guarded to `storytold/photocraft`.
-- `nightly-dispatch.yml` / `nightly-sign.yml`: dispatch-only and repository/branch-guarded;
-  skipped here. Preserved for a future authorized desktop release.
+- `release.yml` and `nightly-sign.yml` are dispatch-only. Native release, signing and
+  Flatpak OCI publishing require both repository variable `NATIVE_RELEASE_ENABLED=true` and
+  dispatch input `authorize_native_release: true`. Leave the variable unset on this fork.
+  Ordinary dispatch starts none of those jobs, even if a version or OCI tag is supplied.
+  The signer also retains its upstream-repository and signer-branch restrictions.
+- `nightly.yml` is dispatch-only and guarded to `storytold/photocraft`. The
+  `nightly-dispatch.yml` relay retains its upstream-only `workflow_run` guard and cannot
+  dispatch a signer from this fork.
 - `notify-services.yml`: job guarded to `storytold/photocraft`; skipped here.
 
 Implementations are preserved verbatim apart from triggers/guards above, so re-enabling is a
-small, reviewable trigger change — not a rewrite.
+small, separately authorized change — not a rewrite.
 
 ## Runners, caches, artifacts
 

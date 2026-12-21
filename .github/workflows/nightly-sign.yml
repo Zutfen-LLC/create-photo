@@ -7,6 +7,10 @@ name: PhotoCraft release-ref nightly signer
 on:
   workflow_dispatch:
     inputs:
+      authorize_native_release:
+        description: "Explicitly authorize this native release operation (also requires NATIVE_RELEASE_ENABLED=true)"
+        type: boolean
+        default: false
       producer_run_id:
         description: Exact untrusted producer Actions run ID
         required: true
@@ -29,6 +33,7 @@ jobs:
     if: >-
       github.repository == 'storytold/photocraft' &&
       github.event_name == 'workflow_dispatch' &&
+      vars.NATIVE_RELEASE_ENABLED == 'true' && inputs.authorize_native_release &&
       github.ref == 'refs/heads/nightly-signer' && github.ref_type == 'branch'
     permissions:
       contents: write
