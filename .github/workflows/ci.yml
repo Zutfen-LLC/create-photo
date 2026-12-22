@@ -221,7 +221,7 @@ jobs:
       # compressed (storytold/craft-common-actions#509). Their libraries stay.
       cache-drop-executables: photocraft-ui-egui photocraft photocraft-web
       lint-cache: false
-      cold-build: ${{ (github.event_name == 'schedule' || inputs.cold_full) }}
+      cold-build: ${{ (github.event_name == 'schedule' || inputs.cold_full == true) }}
       # fmt, egui-fork, clippy, layers, panel-commands, scorecard, the wasm32 check and the
       # missing-translations report (`cargo xtask ci lint`, xtask/src/main.rs), and the CI scripts'
       # own tests.
