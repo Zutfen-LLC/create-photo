@@ -32,6 +32,22 @@ class WorkflowTriggers(unittest.TestCase):
             self.assertIn('      desktop:', block(extended, 'on'))
             self.assertIn('      full_sweep:', block(extended, 'on'))
 
+    def test_main_push_gate_cold_build_input_is_always_boolean(self):
+        # Regression: on push the inputs context is empty, so a bare `inputs.cold_full`
+        # operand yields null for gate.yml's boolean-typed cold-build input; the reusable
+        # call then never starts (no gate jobs, needs.gate.result == failure) and the
+        # aggregate correctly fails closed. The operand must be a comparison so push,
+        # schedule, dispatch and the generated PR view all yield a boolean.
+        extended = (WORKFLOWS / 'ci.yml').read_text()
+        gate = block(extended, 'gate', 2)
+        cold_build = re.search(r'(?m)^      cold-build: (.*)$', gate)
+        self.assertIsNotNone(cold_build)
+        self.assertIn('inputs.cold_full == true', cold_build[1])
+        required = (WORKFLOWS / 'ci-qualification.yml').read_text()
+        pr_cold_build = re.search(r'(?m)^      cold-build: (.*)$', block(required, 'gate', 2))
+        self.assertIsNotNone(pr_cold_build)
+        self.assertIn('false == true', pr_cold_build[1])
+
     def test_pr_qualification_cannot_request_write_permissions(self):
         required = (WORKFLOWS / 'ci-qualification.yml').read_text()
         self.assertNotRegex(required, r'(?m)^ +[\w-]+: write(?:\s|$)')
