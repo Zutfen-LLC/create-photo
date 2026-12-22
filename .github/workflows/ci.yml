@@ -16,10 +16,16 @@ on:
     branches: [main]
   schedule:
     - cron: "11 3 * * *"
-  pull_request:
-    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
+      fast_feedback:
+        description: "Run informational fast feedback only; never a merge qualification"
+        type: boolean
+        default: false
+      cold_full:
+        description: "Cold full validation of this exact source (no publishing)"
+        type: boolean
+        default: false
       full_sweep:
         description: "Run every testkit sweep case and every corpus file, as the nightly run does (runtime comparison and integration validation)"
         type: boolean
@@ -69,16 +75,15 @@ env:
   RUST_BACKTRACE: 1
   # Every case of the long test sweeps and every corpus file (photocraft-testkit `full_sweep`): the
   # nightly run and manual runs with `full_sweep`. Other runs take a sweep part and the corpus samples.
-  PHOTOCRAFT_FULL_SWEEP: ${{ (inputs.full_sweep || github.event_name == 'schedule') && '1' || '0' }}
+  PHOTOCRAFT_FULL_SWEEP: ${{ (inputs.full_sweep || inputs.cold_full || github.event_name == 'schedule') && '1' || '0' }}
   # No test or fuzz run may print a page: the engine refuses to spool, and if something ever
   # bypasses that, lp fails loudly on a printer that does not exist.
   PHOTOCRAFT_NO_PRINT: "1"
   LPDEST: photocraft-no-such-printer
 
-# PR updates cancel older commits for that PR. Main, schedules and dispatches have independent runs.
+# Main, schedules and dispatches have independent runs. PRs use ci-qualification.yml.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.run_id }}
 
 jobs:
   # Git dependencies come from github.com/storytold, and Cargo.lock is complete and up to date.
@@ -102,11 +107,11 @@ jobs:
   # `windows_skip`: the platform-neutral packages whose Windows tests a pull request skips because nothing it
   # changes reaches them (same script); empty on main and dispatch.
   platforms:
-    if: github.event_name != 'schedule'
     timeout-minutes: 10
     name: select platforms
     runs-on: ubuntu-24.04
     outputs:
+      scope: ${{ steps.pick.outputs.scope }}
       windows: ${{ steps.pick.outputs.windows }}
       windows_gpu: ${{ steps.pick.outputs.windows_gpu }}
       windows_skip: ${{ steps.pick.outputs.windows_skip }}
@@ -125,45 +130,39 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
-          DESKTOP: ${{ inputs.desktop }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DESKTOP: ${{ inputs.desktop && !inputs.fast_feedback }}
         run: |
           emit() { printf '%s\n' "$@" >> "$GITHUB_OUTPUT"; }
           if [ "$EVENT" = workflow_dispatch ] && [ "$DESKTOP" = true ]; then
-            emit "windows=true" "windows_gpu=true" "windows_skip=" "linux_skip=none" "web=true"
+            emit "windows=true" "windows_gpu=true" "windows_skip=" "linux_skip=none" "web=true" "scope=full"
             exit 0
           fi
           if [ "$EVENT" != pull_request ]; then
-            emit "windows=false" "windows_gpu=false" "windows_skip=" "linux_skip=none" "web=true"
+            emit "windows=false" "windows_gpu=false" "windows_skip=" "linux_skip=none" "web=true" "scope=full"
             exit 0
           fi
-          # Conservative web selection (#57): the browser build (a fat-LTO wasm build) compiles
-          # nearly every crate, so uncertainty selects it: unknown paths, dependency or lockfile
-          # changes, a failed diff and an empty diff all run the web build. web=false only when
-          # every changed file is documentation (root .md files, docs/ or book/).
-          web=true
-          if changed=$(git diff --name-only "$BASE" HEAD); then
-            if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Ev '^([^/]+\.md|(docs|book)/)' | grep -q .; then
-              web=false
-              echo "::notice::documentation-only change; web build skipped (the Tier 1 gate still runs)"
-            fi
-          else
-            echo "::notice::changed-file selection failed; running the web build anyway"
-          fi
-          emit "web=$web"
+          scope=$(python3 scripts/ci-change-scope.py "$BASE" "$HEAD_SHA")
+          case "$scope" in
+            docs|ci-logic) web=false ;;
+            native|web|full|unknown) web=true ;;
+            *) echo "::error::Invalid scope output"; exit 1 ;;
+          esac
+          emit "scope=$scope" "web=$web"
+          echo "::notice::PR integration scope: $scope"
           # Tier 3 (#57): use desktop dispatch for Windows qualification.
           emit "windows=false"
           emit "windows_gpu=false"
           echo "::notice::Windows desktop legs are on-demand only (dispatch with desktop=true); the Linux gate runs the shared-engine tests."
-          linux_skip=$(python3 scripts/ci-windows-gpu-tests.py --skip-linux "$BASE")
+          linux_skip=
+          if [ "$scope" = native ]; then
+            linux_skip=$(python3 scripts/ci-windows-gpu-tests.py --skip-linux "$BASE")
+          fi
           emit "linux_skip=${linux_skip:-none}"
           if [ -n "$linux_skip" ]; then
             echo "::notice::Tests of packages the pull request does not reach are skipped on Linux (main runs them all): $linux_skip"
           fi
-          skip=$(python3 scripts/ci-windows-gpu-tests.py --skip-neutral "$BASE")
-          emit "windows_skip=$skip"
-          if [ -n "$skip" ]; then
-            echo "::notice::Tests of platform-neutral packages the pull request does not reach are skipped on Windows (the Linux gate still runs them): $skip"
-          fi
+          emit "windows_skip="
 
   # The Linux gate (craft-common-actions gate.yml). Its `lint` leg runs the checks that need no test
   # build. The `build` job builds the tests once and writes one nextest archive per shard
@@ -184,7 +183,7 @@ jobs:
     # `platforms` is skipped on the nightly run, which tests everything. When it fails, its outputs
     # are empty (`linux_skip` included), so the gate still runs and tests everything.
     needs: platforms
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && inputs.fast_feedback)) }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -207,11 +206,11 @@ jobs:
       dev-debug: "0"
       cache-version: v2
       env: |
-        PHOTOCRAFT_FULL_SWEEP=${{ (inputs.full_sweep || github.event_name == 'schedule') && '1' || '0' }}
+        PHOTOCRAFT_FULL_SWEEP=${{ (inputs.full_sweep || inputs.cold_full || github.event_name == 'schedule') && '1' || '0' }}
         PHOTOCRAFT_NO_PRINT=1
         LPDEST=photocraft-no-such-printer
         CARGO_PROFILE_TEST_STRIP=symbols
-        PHOTOCRAFT_CI_EXCLUDE=${{ github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.linux_skip != 'none' && needs.platforms.outputs.linux_skip || '' }}
+        PHOTOCRAFT_CI_EXCLUDE=${{ github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.scope == 'native' && needs.platforms.outputs.linux_skip != 'none' && needs.platforms.outputs.linux_skip || '' }}
         PHOTOCRAFT_CORPUS_TESTS=1
         RAYON_NUM_THREADS=4
       timeout-minutes: 100
@@ -222,11 +221,11 @@ jobs:
       # compressed (storytold/craft-common-actions#509). Their libraries stay.
       cache-drop-executables: photocraft-ui-egui photocraft photocraft-web
       lint-cache: false
-      cold-build: ${{ github.event_name == 'schedule' }}
+      cold-build: ${{ (github.event_name == 'schedule' || inputs.cold_full) }}
       # fmt, egui-fork, clippy, layers, panel-commands, scorecard, the wasm32 check and the
       # missing-translations report (`cargo xtask ci lint`, xtask/src/main.rs), and the CI scripts'
       # own tests.
-      lint-command: python3 scripts/test-ci-gpu-lavapipe.py && python3 scripts/test-ci-windows-gpu-tests.py && python3 scripts/test-ci-test-times.py && python3 scripts/test-ci-toolchain-bump.py && python3 scripts/test-ci-clear-rolling-cache.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && cargo xtask ci lint
+      lint-command: python3 scripts/test-ci-gpu-lavapipe.py && python3 scripts/test-ci-windows-gpu-tests.py && python3 scripts/test-ci-test-times.py && python3 scripts/test-ci-toolchain-bump.py && python3 scripts/test-ci-clear-rolling-cache.py && python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && cargo xtask ci lint
       archive-command: cargo xtask-gate archive --gpu-shard
       after-archive-command: cargo xtask-gate doctest
       test-shards: 4
@@ -275,7 +274,7 @@ jobs:
       # identical-code folding and PDBs; the link arguments in build.rs (/DELAYLOAD, delayimp.lib)
       # are lld-link options too.
       env: |
-        PHOTOCRAFT_FULL_SWEEP=${{ (inputs.full_sweep || github.event_name == 'schedule') && '1' || '0' }}
+        PHOTOCRAFT_FULL_SWEEP=${{ (inputs.full_sweep || inputs.cold_full || github.event_name == 'schedule') && '1' || '0' }}
         PHOTOCRAFT_NO_PRINT=1
         LPDEST=photocraft-no-such-printer
         CARGO_TARGET_DIR=D:\t
@@ -366,7 +365,7 @@ jobs:
   # Main pushes and dispatches have no Linux exclusions, so they always run it.
   test-without-heif:
     needs: [turn, platforms]
-    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && !(github.event_name == 'pull_request' && needs.platforms.result == 'success' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
+    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && inputs.fast_feedback)) && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && github.event_name != 'schedule' && !(github.event_name == 'pull_request' && needs.platforms.result == 'success' && needs.platforms.outputs.scope == 'native' && contains(format(' {0} ', needs.platforms.outputs.linux_skip), ' photocraft-io ')) }}
     timeout-minutes: 60
     name: test (without heif)
     # The gate's runner: its cache entry is keyed on the OS.
@@ -411,6 +410,7 @@ jobs:
       # exports CARGO_HOME, which the gate's legs do not have; align-environment leaves it out of
       # the cache paths.
       - uses: storytold/craft-common-actions/actions/rust-cache@main
+        if: ${{ !(github.event_name == 'schedule' || inputs.cold_full) }}
         with:
           cache-version: v2
           job: gate
@@ -430,7 +430,7 @@ jobs:
     needs: [platforms, turn]
     # platforms skipped (schedule, unrelated label) keeps the web leg skipped; a platforms
     # failure widens coverage instead (selection uncertainty selects web, #57).
-    if: ${{ !cancelled() && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && (needs.platforms.outputs.web == 'true' || needs.platforms.result == 'failure') }}
+    if: ${{ !cancelled() && !((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && inputs.fast_feedback)) && needs.turn.result != 'cancelled' && needs.turn.outputs.run != 'false' && (needs.platforms.outputs.web == 'true' || needs.platforms.result == 'failure') }}
     runs-on: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLUSTER_RUNNERS == 'true' && 'artcraft-k8s-main' || 'ubuntu-latest' }}
     env:
       # Match release.yml so PR results reflect what would actually ship.
@@ -449,6 +449,14 @@ jobs:
       - name: Check out craft-i18n
         uses: storytold/craft-common-actions/actions/checkout-craft-i18n@main
 
+      - name: Check out pinned served fonts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: cc9269cd8d8258785dac603fba3122e5d2556795
+          path: .craft-fonts
+          persist-credentials: false
+
       - id: rust
         uses: storytold/craft-common-actions/actions/rust-channel@main
       - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f # v1.0.0
@@ -457,6 +465,7 @@ jobs:
           targets: ${{ steps.rust.outputs.targets }}
           components: ${{ steps.rust.outputs.components }}
       - uses: storytold/craft-common-actions/actions/rust-cache@main
+        if: ${{ !(github.event_name == 'schedule' || inputs.cold_full) }}
         with:
           cache-version: v2
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
@@ -473,7 +482,17 @@ jobs:
           # Pull requests skip wasm-opt --converge (minutes slower); main keeps it, so the size
           # gate on a PR measures a slightly larger wasm than main produces.
           PHOTOCRAFT_WEB_WASM_OPT_CONVERGE: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-        run: packaging/web/package.sh
+          PHOTOCRAFT_WEB_FONTS_DIR: ${{ github.workspace }}/.craft-fonts
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C .craft-fonts rev-parse HEAD)" = cc9269cd8d8258785dac603fba3122e5d2556795
+          packaging/web/package.sh
+          du -b dist/release/*.zip
+          shopt -s nullglob
+          packages=(dist/release/*.zip)
+          (( ${#packages[@]} == 1 ))
+          unzip -tq "${packages[0]}"
+          sha256sum -- "${packages[0]}"
       - name: Report wasm size
         if: success()
         run: |
@@ -492,6 +511,14 @@ jobs:
             largest=$(find target/web-package -type f -printf '%s %f\n' | sort -n | tail -1)
             row "largest file in the site: ${largest#* }" "${largest%% *}" "24 MiB"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke the extracted release ZIP under a subpath
+        timeout-minutes: 6
+        run: |
+          shopt -s nullglob
+          packages=(dist/release/*.zip)
+          (( ${#packages[@]} == 1 ))
+          python3 scripts/ci-smoke-web-package.py "${packages[0]}" photocraft .craft-fonts
 
   fuzz:
     timeout-minutes: 60
@@ -851,17 +878,15 @@ jobs:
           echo "::warning title=Newer Rust release::$msg"
           echo "$msg" >> "$GITHUB_STEP_SUMMARY"
 
-  # Stable web-first aggregate (#57): the Tier 1 required-check candidate. Passes only when
+  # Main and extended evidence. The generated PR workflow owns the required check. Passes only when
   # every applicable leg succeeded; missing, failed, cancelled or unexpectedly skipped
   # required legs fail it (scripts/ci-web-first-aggregate.py, tested in the lint leg).
   # Its `if` mirrors the gate job's, so unrelated label events neither run it nor pass it.
-  web-first:
-    name: web-first aggregate
-    needs: [gate, platforms, test-without-heif, web, git-sources]
-    # Override implicit success() to evaluate dependency failures/skips, but let
-    # GitHub cancel this check (rather than continue with always()).
-    if: ${{ !cancelled() }}
-    timeout-minutes: 10
+  fast-feedback:
+    name: fast feedback (informational)
+    needs: platforms
+    if: ${{ !cancelled() && ((github.event_name == 'pull_request' && (toJSON(github.event.pull_request.draft) == 'true' || github.event.action == 'converted_to_draft')) || (github.event_name == 'workflow_dispatch' && inputs.fast_feedback)) }}
+    timeout-minutes: 12
     runs-on: ubuntu-24.04
     steps:
       - name: Harden runner
@@ -870,9 +895,104 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: CI regression tests
+        run: python3 scripts/test-ci-change-scope.py && python3 scripts/test-ci-web-first-aggregate.py && python3 scripts/test-ci-web-first-triggers.py && python3 scripts/test-ci-fast-feedback.py && python3 scripts/ci-generate-pr-workflow.py --check
+      - name: Verify selection and configuration
+        env:
+          SELECTOR: ${{ needs.platforms.result }}
+          SCOPE: ${{ needs.platforms.outputs.scope }}
+          FAST: ${{ inputs.fast_feedback }}
+          COLD: ${{ inputs.cold_full }}
+        run: |
+          test "$SELECTOR" = success
+          if [ "$FAST" = true ] && [ "$COLD" = true ]; then
+            echo "::error::Choose fast feedback or cold full validation, not both"
+            exit 1
+          fi
+          case "$SCOPE" in docs|ci-logic|native|web|full) ;; *) exit 1 ;; esac
+      - name: Plan bounded checks for this integration
+        id: plan
+        env:
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          SCOPE: ${{ needs.platforms.outputs.scope }}
+        run: python3 scripts/ci-fast-feedback.py
+      - name: Lint workflows
+        if: steps.plan.outputs.lint == 'true'
+        run: |
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --max-time 45 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes=
+      - id: rust
+        if: needs.platforms.outputs.scope != 'docs' && needs.platforms.outputs.scope != 'ci-logic'
+        uses: storytold/craft-common-actions/actions/rust-channel@main
+      - name: Rust formatting
+        if: steps.rust.outcome == 'success'
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt
+          cargo +"$TOOLCHAIN" fmt --all -- --check
+      - name: Localized Rust feedback (150 second budget)
+        if: steps.plan.outputs.package != ''
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.toolchain }}
+          PACKAGE: ${{ steps.plan.outputs.package }}
+          WASM: ${{ steps.plan.outputs.wasm }}
+          CARGO_BUILD_JOBS: '2'
+        run: python3 scripts/ci-fast-feedback.py rust
+
+  web-first:
+    name: extended CI aggregate
+    needs: [fast-feedback, gate, platforms, test-without-heif, web, git-sources]
+    # Override implicit success() to evaluate dependency failures/skips, but let
+    # GitHub cancel this check (rather than continue with always()).
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check live PR identity
+        id: live-pr
+        shell: bash
+        if: github.event_name == 'pull_request' && toJSON(github.event.pull_request.draft) == 'false' && github.event.action != 'converted_to_draft'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.number }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$EVENT_BASE $EVENT_HEAD"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" | jq -e \
+            --arg base "$EVENT_BASE" --arg head "$EVENT_HEAD" \
+            '.state == "open" and .draft == false and .base.sha == $base and .head.sha == $head'
+          printf 'Qualified integration=%s base=%s head=%s\n' "$GITHUB_SHA" "$EVENT_BASE" "$EVENT_HEAD"
+      - name: Verify the generated PR workflow contract
+        run: python3 scripts/ci-generate-pr-workflow.py --check
       - name: Check Tier 1 legs
         env:
+          LIVE_PR_RESULT: ${{ steps.live-pr.outcome }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_DRAFT: ${{ toJSON(github.event.pull_request.draft) }}
+          FAST_DISPATCH: ${{ inputs.fast_feedback }}
+          FAST_RESULT: ${{ needs.fast-feedback.result }}
+          SCOPE: ${{ needs.platforms.outputs.scope }}
           GATE_RESULT: ${{ needs.gate.result }}
           WEB_RESULT: ${{ needs.web.result }}
           HEIF_RESULT: ${{ needs.test-without-heif.result }}
