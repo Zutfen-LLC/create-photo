@@ -476,7 +476,9 @@ impl ClipboardState {
         let generation = self.begin_generation();
         self.actions.push_back(PendingAction { generation, doc: self.active_doc, menu: !from_keydown, need: CompletionNeed::Either, satisfied: false });
         self.read_in_flight = Some(generation);
-        self.read_started_from_menu = !from_keydown;
+        // File > New also uses the service, but a document-less sizing probe
+        // is not a menu paste and must not take over a later keyboard gesture.
+        self.read_started_from_menu = !from_keydown && self.active_doc.is_some();
         if from_keydown {
             self.awaiting_events.push_back(generation);
         }
