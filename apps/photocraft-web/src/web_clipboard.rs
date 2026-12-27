@@ -23,24 +23,55 @@ use photocraft_doc::DocId;
 /// Decoded straight RGBA8 clipboard image: width, height, pixels.
 pub(crate) type ClipboardImage = (u32, u32, Vec<u8>);
 
-/// What a paste found, with the reason named when there is nothing to paste:
-/// genuinely empty, an image this build cannot use, a denied or unavailable
-/// browser read, and an image that failed to decode are reported differently
-/// and never as an empty clipboard.
-pub(crate) const EMPTY_MESSAGE: &str = "Nothing to paste: the clipboard holds no image";
-/// The clipboard held an image in a format this build does not decode.
-pub(crate) const UNSUPPORTED_MESSAGE: &str =
-    "Nothing to paste: the clipboard holds an image format Photo can't use. Copy a PNG, JPEG, WebP, GIF, BMP or TIFF image instead.";
+/// What the browser exposed, not a claim about the whole system clipboard.
+/// Neither an empty DataTransfer nor an empty clipboard.read() array proves
+/// the OS clipboard is empty: the browser may have filtered all its formats.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoImage {
+    Unknown,
+    NonImage,
+    Unsupported,
+}
+
+impl NoImage {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Unknown => "The browser did not expose usable clipboard data.",
+            Self::NonImage => "Nothing to paste as an image: the browser exposed only non-image data.",
+            Self::Unsupported => UNSUPPORTED_MESSAGE,
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn from_types<'a>(types: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut feedback = Self::Unknown;
+        for ty in types {
+            if mime_extension(ty).is_some() {
+                // A supported representation was listed but no readable
+                // file/blob was exposed. Do not call it non-image data.
+                return Self::Unknown;
+            }
+            if is_image_type(ty) {
+                feedback = Self::Unsupported;
+            } else if !ty.is_empty() && ty != "Files" && feedback == Self::Unknown {
+                feedback = Self::NonImage;
+            }
+        }
+        feedback
+    }
+}
+
+/// The browser exposed an image in a format this build does not decode.
+pub(crate) const UNSUPPORTED_MESSAGE: &str = "The browser exposed an unsupported image format. Copy a PNG or JPEG instead.";
 /// The browser refused the read (permission denied, or the page is not focused).
 pub(crate) const DENIED_MESSAGE: &str =
     "Paste was denied by the browser. Allow clipboard access for this site, or click the canvas and press Ctrl+V (Cmd+V on macOS) to paste.";
-/// The browser offers no clipboard read the page may call (for example,
-/// reading from the Edit menu in Firefox, which has no `clipboard.read`).
+/// The browser does not offer a callable clipboard read in this context.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const UNAVAILABLE_MESSAGE: &str =
     "This browser doesn't allow reading the clipboard from the menu. Click the canvas and press Ctrl+V (Cmd+V on macOS) to paste instead.";
-/// A read is in flight; its completion pastes once or replaces this message.
-pub(crate) const READING_MESSAGE: &str = "Reading the clipboard to paste…";
+/// A read is in flight; the browser may still be asking for permission.
+pub(crate) const READING_MESSAGE: &str = "Reading clipboard… To paste now, click the canvas and press Ctrl+V (Cmd+V on macOS).";
 /// Copying a layer to the system clipboard was refused by the browser.
 #[cfg(target_arch = "wasm32")]
 pub(crate) const COPY_FAILED_MESSAGE: &str = "Couldn't copy the layer to the clipboard: the browser refused the write.";
@@ -85,12 +116,14 @@ struct PendingTap {
 pub(crate) struct ClipboardState {
     /// The text of the last capture, for a type-edit paste no window reply answers.
     text: Option<String>,
-    /// The last capture held a clipboard with no image (text or nothing).
-    known_empty: bool,
+    /// One-shot feedback from a DOM capture, not an OS clipboard snapshot.
+    capture_feedback: Option<NoImage>,
     /// The generation whose asynchronous `clipboard.read()` is under way.
     /// Read and decode flights are tracked separately: a generation has
     /// both completions racing, and neither may clear the other's slot.
     read_in_flight: Option<u64>,
+    /// The read started from the menu rather than this keyboard gesture.
+    read_started_from_menu: bool,
     /// The generation whose paste-event image decode is under way.
     decode_in_flight: Option<u64>,
     /// Generations of keydown paste gestures whose DOM `paste` event has
@@ -173,9 +206,8 @@ impl ClipboardState {
         self.actions.clear();
         self.capture_unclaimed = false;
         self.generation_pasted = false;
-        // Clipboard knowledge from the superseded generation is stale: a
-        // text capture sets the flag again after this, in its own branch.
-        self.known_empty = false;
+        self.capture_feedback = None;
+        self.status = None;
         // Keydown gestures of the superseded generation will never match a
         // future event: their events arrive stale by generation instead.
         self.awaiting_events.retain(|g| *g != old);
@@ -184,6 +216,17 @@ impl ClipboardState {
 
     fn any_in_flight(&self) -> bool {
         self.read_in_flight.is_some() || self.decode_in_flight.is_some()
+    }
+
+    fn menu_read_pending(&self) -> bool {
+        self.read_started_from_menu && self.read_in_flight == Some(self.generation)
+    }
+
+    /// Retire app ownership without touching the browser's genuine prompt.
+    /// A later resolution cannot consume a newer action or report its status.
+    fn retire_menu_read(&mut self) {
+        self.begin_generation();
+        self.read_in_flight = None;
     }
 
     /// The in-flight actions are only document-less probes (the File > New
@@ -210,7 +253,6 @@ impl ClipboardState {
         self.suppress_paste = false;
         self.release_owed = false;
         self.text = None;
-        self.known_empty = false;
         self.status = None;
     }
 
@@ -222,10 +264,29 @@ impl ClipboardState {
     /// hook, not at the listener, is what serves the first legitimate paste
     /// that arrives after the notice-free frame painted but before the next
     /// hook ran, when no between-frames signal yet knows the window is ready.
+    #[cfg(test)]
     fn on_paste_event(&mut self, image_mime: Option<&str>, text: Option<String>) -> Option<u64> {
+        let feedback = if text.is_some() { NoImage::NonImage } else { NoImage::Unknown };
+        self.capture_paste(image_mime, text, feedback)
+    }
+
+    fn capture_paste(&mut self, image_mime: Option<&str>, text: Option<String>, feedback: NoImage) -> Option<u64> {
         self.text = text.filter(|t| !t.is_empty());
         match image_mime {
             Some(_) => {
+                // The DOM gesture is the fallback offered while a menu read
+                // waits. It owns its own payload; the pending menu result is
+                // no longer actionable, whether the keydown was claimed or not.
+                if self.menu_read_pending() {
+                    let key_already_claimed = self.awaiting_events.contains(&self.generation);
+                    self.retire_menu_read();
+                    let generation = self.generation;
+                    self.capture_unclaimed = !key_already_claimed;
+                    self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
+                    self.decode_in_flight = Some(generation);
+                    self.suppress_paste = true;
+                    return Some(generation);
+                }
                 // Match the event to the oldest keydown gesture still
                 // awaiting its event. That gesture's generation owns this
                 // event whether its read is still running, already pasted
@@ -234,7 +295,7 @@ impl ClipboardState {
                 // newer generation's state).
                 if let Some(joined) = self.awaiting_events.pop_front() {
                     if joined == self.generation {
-                        self.known_empty = false;
+                        self.capture_feedback = None;
                         self.suppress_paste = true;
                         self.decode_in_flight = Some(joined);
                     }
@@ -251,7 +312,6 @@ impl ClipboardState {
                     let generation = self.generation;
                     self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
                     self.decode_in_flight = Some(generation);
-                    self.known_empty = false;
                     self.suppress_paste = true;
                     return Some(generation);
                 }
@@ -262,7 +322,6 @@ impl ClipboardState {
                 self.capture_unclaimed = true;
                 self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
                 self.decode_in_flight = Some(generation);
-                self.known_empty = false;
                 self.suppress_paste = true;
                 Some(generation)
             }
@@ -277,7 +336,7 @@ impl ClipboardState {
                 self.decode_in_flight = None;
                 self.pending_taps.clear();
                 self.serve_queue.clear();
-                self.known_empty = true;
+                self.capture_feedback = Some(feedback);
                 None
             }
         }
@@ -312,7 +371,7 @@ impl ClipboardState {
             return;
         }
         self.text = text.filter(|t| !t.is_empty());
-        self.known_empty = false;
+        self.capture_feedback = None;
         let mut satisfied_any = false;
         if from_read {
             for action in self.actions.iter_mut() {
@@ -393,16 +452,16 @@ impl ClipboardState {
         let generation = self.begin_generation();
         self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Either, satisfied: false });
         self.read_in_flight = Some(generation);
+        self.read_started_from_menu = !from_keydown;
         if from_keydown {
             self.awaiting_events.push_back(generation);
         }
         Claim::Started(generation)
     }
 
-    /// A `clipboard.read()` finished with no usable image: text, empty, or a
-    /// refused/unavailable read, each reported as its own message.
+    /// A `clipboard.read()` finished without a readable image representation.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn complete_read_without_image(&mut self, generation: u64, text: Option<String>, message: (String, bool)) {
+    fn complete_read_without_image(&mut self, generation: u64, text: Option<String>, feedback: NoImage) {
         if self.read_in_flight == Some(generation) {
             self.read_in_flight = None;
         }
@@ -416,13 +475,8 @@ impl ClipboardState {
             return;
         }
         self.text = text.filter(|t| !t.is_empty());
-        // Deliberately not `known_empty`: that flag short-circuits the next
-        // paste into an empty answer without attempting a read, so a
-        // permission denial (or an image copied since) would be misreported
-        // as an empty clipboard on exactly that next paste. The empty
-        // result is already reported in the status message above; the next
-        // paste must read the clipboard again and report what it finds.
-        self.status = Some(message);
+        // This result reports once; a subsequent paste reads live again.
+        self.status = Some((feedback.message().to_owned(), false));
     }
 
     /// A read (`from_read`) or decode failed: keep the internal copy usable
@@ -458,19 +512,18 @@ fn lock(state: &SharedClipboard) -> std::sync::MutexGuard<'_, ClipboardState> {
 
 /// What the synchronous clipboard service answers from the shared state.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Get {
+enum Get {
     /// Serve this image.
     Image(ClipboardImage),
-    /// The clipboard verifiably holds no image right now.
-    Empty,
+    /// Browser feedback from this paste event, not the entire clipboard.
+    NoImage(NoImage),
     /// A browser read must start (paste with nothing captured yet).
     Read,
     /// A read is already under way for this paste action.
     InFlight,
 }
 
-/// Decide a paste read from the state. `known_empty` answers once, so a menu
-/// paste long after a text paste tries a real read instead of trusting it.
+/// Decide a paste read from the state. DOM feedback is consumed once.
 fn decide(state: &mut ClipboardState) -> Get {
     // Armed by injected taps: serve the oldest armed image in this
     // document. An arming from another context (a clipboard-size probe
@@ -487,9 +540,9 @@ fn decide(state: &mut ClipboardState) -> Get {
     if state.any_in_flight() {
         return Get::InFlight;
     }
-    if state.known_empty {
-        state.known_empty = false;
-        return Get::Empty;
+    if let Some(feedback) = state.capture_feedback.take() {
+        state.keydowns_pending = state.keydowns_pending.saturating_sub(1);
+        return Get::NoImage(feedback);
     }
     Get::Read
 }
@@ -505,10 +558,10 @@ pub(crate) fn get_image(state: &SharedClipboard, start_read: &(dyn Fn() + Send +
     let decision = decide(&mut lock(state));
     match decision {
         Get::Image(image) => Ok(Some(image)),
-        Get::Empty => Ok(None),
+        Get::NoImage(feedback) => Err(feedback.message().to_owned()),
         Get::Read => {
             start_read();
-            Err(NOT_READY_MESSAGE.to_string())
+            Err(if lock(state).any_in_flight() { READING_MESSAGE } else { NOT_READY_MESSAGE }.to_owned())
         }
         Get::InFlight => {
             // Register this paste action with the running read (a keydown
@@ -544,6 +597,10 @@ pub(crate) fn note_keydowns(state: &SharedClipboard, count: u64) {
 pub(crate) fn set_active_doc(state: &SharedClipboard, doc: Option<DocId>) {
     let mut state = lock(state);
     if state.active_doc != doc {
+        if state.active_doc.is_some() && state.menu_read_pending() {
+            state.retire_menu_read();
+        }
+        state.capture_feedback = None;
         state.active_doc = doc;
     }
 }
@@ -570,6 +627,7 @@ fn drain_frame(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: b
         if typing {
             // Focus is in a text field: image taps never inject there.
             state.pending_taps.clear();
+            state.capture_feedback = None;
         } else {
             // One tap per owed action whose document is still active;
             // taps from switched-away or closed documents drop here. Each
@@ -699,6 +757,11 @@ pub(crate) fn mime_extension(mime: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn is_image_type(mime: &str) -> bool {
+    mime.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
 /// Decode clipboard image bytes through the file importer, so a paste gets
 /// the dimensions, transparency and colour handling of a placed file. The
 /// first raster layer's pixels are the clipboard bitmap; a clipboard image
@@ -709,7 +772,7 @@ pub(crate) fn decode_clipboard_image(mime: &str, bytes: &[u8]) -> Result<Clipboa
     };
     let name = format!("clipboard.{ext}");
     let imported = photocraft_io::import_with_options(&name, bytes, &photocraft_io::ImportOptions::default())
-        .map_err(|e| format!("Couldn't read the image on the clipboard: {e}"))?;
+        .map_err(|_| "Couldn't read the image on the clipboard: decoding failed".to_owned())?;
     let doc = &imported.document;
     let bounds = doc.bounds();
     let (w, h) = (bounds.width(), bounds.height());
@@ -743,40 +806,54 @@ fn js_error(error: &wasm_bindgen::JsValue) -> String {
     error.dyn_ref::<web_sys::DomException>().map_or_else(|| format!("{error:?}"), |e| format!("{}: {}", e.name(), e.message()))
 }
 
-/// Map a failed `clipboard.read()` to the message that names the failure:
-/// a refused permission is not an empty clipboard, and a browser without
-/// the read API is not either.
-#[cfg(target_arch = "wasm32")]
-fn read_failure(error: &wasm_bindgen::JsValue) -> String {
-    use wasm_bindgen::JsCast as _;
-    match error.dyn_ref::<web_sys::DomException>().map(|e| e.name()) {
-        Some(name) if name == "NotAllowedError" || name == "SecurityError" => DENIED_MESSAGE.to_string(),
-        _ => UNAVAILABLE_MESSAGE.to_string(),
+/// Classify the browser's error category without echoing exception details.
+#[cfg(any(target_arch = "wasm32", test))]
+fn read_failure_message(name: Option<&str>) -> &'static str {
+    match name {
+        Some("NotAllowedError") => DENIED_MESSAGE,
+        Some("SecurityError") => UNAVAILABLE_MESSAGE,
+        _ => NoImage::Unknown.message(),
     }
 }
 
-/// Read the system clipboard with `navigator.clipboard.read()`: the first
-/// image item decoded, with any text it carries. Both are `None` when the
-/// clipboard holds neither.
 #[cfg(target_arch = "wasm32")]
-async fn read_system_clipboard() -> Result<(Option<ClipboardImage>, Option<String>), String> {
+fn read_failure(error: &wasm_bindgen::JsValue) -> String {
+    use wasm_bindgen::JsCast as _;
+    let name = error.dyn_ref::<web_sys::DomException>().map(web_sys::DomException::name);
+    read_failure_message(name.as_deref()).to_owned()
+}
+
+#[cfg(target_arch = "wasm32")]
+enum BrowserRead {
+    Image(ClipboardImage, Option<String>),
+    NoImage(NoImage, Option<String>),
+}
+
+/// Read the first supported image the browser exposes, along with any text.
+#[cfg(target_arch = "wasm32")]
+async fn read_system_clipboard() -> Result<BrowserRead, String> {
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen_futures::JsFuture;
-    let window = web_sys::window().ok_or_else(|| UNAVAILABLE_MESSAGE.to_string())?;
+    let window = web_sys::window().ok_or_else(|| UNAVAILABLE_MESSAGE.to_owned())?;
     if !window.is_secure_context() {
-        return Err(UNAVAILABLE_MESSAGE.to_string());
+        return Err(UNAVAILABLE_MESSAGE.to_owned());
     }
-    let navigator = window.navigator();
-    let clipboard = navigator.clipboard();
-    // Firefox has a clipboard object but no `read`: calling through the
-    // generated binding would throw, so ask what the browser offers first.
-    let read_fn = js_sys::Reflect::get(clipboard.as_ref(), &wasm_bindgen::JsValue::from_str("read")).map_err(|e| read_failure(&e))?;
-    if !read_fn.is_function() {
-        return Err(UNAVAILABLE_MESSAGE.to_string());
+    let clipboard = window.navigator().clipboard();
+    if clipboard.is_null() || clipboard.is_undefined() {
+        return Err(UNAVAILABLE_MESSAGE.to_owned());
     }
-    let items = JsFuture::from(clipboard.read()).await.map_err(|e| read_failure(&e))?;
-    let items: js_sys::Array = items.dyn_into().map_err(|_| UNAVAILABLE_MESSAGE.to_string())?;
+    // Keep the browser's normal receiver and gesture gate. Reflective invocation
+    // also handles a synchronous exception separately from a missing method.
+    let read = js_sys::Reflect::get(clipboard.as_ref(), &wasm_bindgen::JsValue::from_str("read"))
+        .map_err(|e| read_failure(&e))?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| UNAVAILABLE_MESSAGE.to_owned())?;
+    let unknown = || NoImage::Unknown.message().to_owned();
+    let result = read.call0(clipboard.as_ref()).map_err(|e| read_failure(&e))?.dyn_into::<js_sys::Promise>().map_err(|_| unknown())?;
+    let items = JsFuture::from(result).await.map_err(|e| read_failure(&e))?;
+    let items: js_sys::Array = items.dyn_into().map_err(|_| unknown())?;
     let mut text: Option<String> = None;
+    let mut exposed_types = Vec::new();
     for item_value in items.iter() {
         let Ok(item) = item_value.dyn_into::<web_sys::ClipboardItem>() else { continue };
         let types: js_sys::Array = item.types();
@@ -785,23 +862,24 @@ async fn read_system_clipboard() -> Result<(Option<ClipboardImage>, Option<Strin
             let Some(ty) = ty.as_string() else { continue };
             if ty == "text/plain" && text.is_none() {
                 let blob = JsFuture::from(item.get_type(&ty)).await.map_err(|e| read_failure(&e))?;
-                let blob: web_sys::Blob = blob.dyn_into().map_err(|_| UNAVAILABLE_MESSAGE.to_string())?;
+                let blob: web_sys::Blob = blob.dyn_into().map_err(|_| unknown())?;
                 let body = JsFuture::from(blob.text()).await.map_err(|e| read_failure(&e))?;
                 text = body.as_string().filter(|t| !t.is_empty());
-            } else if ty.starts_with("image/") && image_mime.is_none() {
-                image_mime = Some(ty);
+            } else if mime_extension(&ty).is_some() && image_mime.is_none() {
+                image_mime = Some(ty.clone());
             }
+            exposed_types.push(ty);
         }
         if let Some(mime) = image_mime {
             let blob = JsFuture::from(item.get_type(&mime)).await.map_err(|e| read_failure(&e))?;
-            let blob: web_sys::Blob = blob.dyn_into().map_err(|_| UNAVAILABLE_MESSAGE.to_string())?;
+            let blob: web_sys::Blob = blob.dyn_into().map_err(|_| unknown())?;
             let body = JsFuture::from(blob.array_buffer()).await.map_err(|e| read_failure(&e))?;
             let bytes = js_sys::Uint8Array::new(&body).to_vec();
             let image = decode_clipboard_image(&mime, &bytes)?;
-            return Ok((Some(image), text));
+            return Ok(BrowserRead::Image(image, text));
         }
     }
-    Ok((None, text))
+    Ok(BrowserRead::NoImage(NoImage::from_types(exposed_types.iter().map(String::as_str)), text))
 }
 
 /// Start one `clipboard.read()` for a menu paste that had nothing captured,
@@ -822,8 +900,8 @@ pub(crate) fn spawn_read(state: SharedClipboard, ctx: egui::Context) {
         {
             let mut state = lock(&state);
             match outcome {
-                Ok((Some(image), text)) => state.complete_image(generation, true, image, text),
-                Ok((None, text)) => state.complete_read_without_image(generation, text, (EMPTY_MESSAGE.to_string(), false)),
+                Ok(BrowserRead::Image(image, text)) => state.complete_image(generation, true, image, text),
+                Ok(BrowserRead::NoImage(feedback, text)) => state.complete_read_without_image(generation, text, feedback),
                 Err(message) => state.complete_failure(generation, true, message),
             }
         }
@@ -831,22 +909,25 @@ pub(crate) fn spawn_read(state: SharedClipboard, ctx: egui::Context) {
     });
 }
 
-/// The first image file in a paste event's clipboard data, with its MIME type.
+/// Image file or safe no-image feedback from a DOM paste's visible data.
 #[cfg(target_arch = "wasm32")]
-fn pasted_image(event: &web_sys::ClipboardEvent) -> Option<(String, web_sys::Blob)> {
+fn pasted_image(data: Option<&web_sys::DataTransfer>) -> Result<(String, web_sys::Blob), NoImage> {
     use wasm_bindgen::JsCast as _;
-    let data = event.clipboard_data()?;
+    let data = data.ok_or(NoImage::Unknown)?;
+    let mut types: Vec<_> = data.types().iter().filter_map(|ty| ty.as_string()).collect();
     let items = data.items();
     for i in 0..items.length() {
         let Some(item) = items.get(i) else { continue };
-        if item.kind() != "file" || !item.type_().starts_with("image/") {
-            continue;
+        let mime = item.type_();
+        if item.kind() == "file"
+            && mime_extension(&mime).is_some()
+            && let Ok(Some(file)) = item.get_as_file()
+        {
+            return Ok((mime, file.unchecked_into::<web_sys::Blob>()));
         }
-        if let Ok(Some(file)) = item.get_as_file() {
-            return Some((item.type_(), file.unchecked_into::<web_sys::Blob>()));
-        }
+        types.push(mime);
     }
-    None
+    Err(NoImage::from_types(types.iter().map(String::as_str)))
 }
 
 /// Listen for DOM `paste` events and capture each one into the shared state.
@@ -862,10 +943,16 @@ pub(crate) fn listen_paste(state: SharedClipboard, ctx: egui::Context) {
         if crate::web::STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let text = event.clipboard_data().and_then(|data| data.get_data("text/plain").ok()).filter(|t: &String| !t.is_empty());
-        let pasted = pasted_image(&event);
-        let generation = lock(&state).on_paste_event(pasted.as_ref().map(|(mime, _)| mime.as_str()), text.clone());
-        let Some((mime, blob)) = pasted else { return };
+        let data = event.clipboard_data();
+        let text = data.as_ref().and_then(|data| data.get_data("text/plain").ok()).filter(|t: &String| !t.is_empty());
+        let (mime, blob) = match pasted_image(data.as_ref()) {
+            Ok(image) => image,
+            Err(feedback) => {
+                lock(&state).capture_paste(None, text, feedback);
+                return;
+            }
+        };
+        let generation = lock(&state).capture_paste(Some(&mime), text.clone(), NoImage::Unknown);
         // The capture is tentative until the next raw-input hook: an owned
         // hook discards it stale there (see `on_paste_event`).
         let Some(generation) = generation else { return };
@@ -873,7 +960,7 @@ pub(crate) fn listen_paste(state: SharedClipboard, ctx: egui::Context) {
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
             use wasm_bindgen_futures::JsFuture;
-            let outcome = JsFuture::from(blob.array_buffer()).await.map_err(|e| js_error(&e)).and_then(|body| {
+            let outcome = JsFuture::from(blob.array_buffer()).await.map_err(|e| read_failure(&e)).and_then(|body| {
                 let bytes = js_sys::Uint8Array::new(&body).to_vec();
                 decode_clipboard_image(&mime, &bytes)
             });
@@ -917,8 +1004,8 @@ pub(crate) fn spawn_write_image(state: SharedClipboard, png: Vec<u8>) {
             Ok::<(), String>(())
         }
         .await;
-        if let Err(e) = outcome {
-            log::warn!("web clipboard write: {e}");
+        if outcome.is_err() {
+            log::warn!("web clipboard write refused");
             // The copy reported success optimistically (the service is
             // synchronous, the write is not): surface the refusal in the
             // status line instead of leaving it log-only.
@@ -1196,7 +1283,7 @@ mod tests {
         let failed = claim_gen(&state);
         shell_frame(&state, true, Vec::new());
         lock(&state).complete_failure(failed, true, DENIED_MESSAGE.to_string());
-        lock(&state).complete_read_without_image(failed, None, (EMPTY_MESSAGE.to_string(), false));
+        lock(&state).complete_read_without_image(failed, None, NoImage::Unknown);
         shell_frame(&state, false, Vec::new());
         assert_nothing_owed(&state);
     }
@@ -1319,10 +1406,10 @@ mod tests {
         let mut again = Vec::new();
         drain_paste_events(&state, &mut again, false, None);
         assert!(again.is_empty(), "a completed capture triggers exactly one paste");
-        // A later text-only paste on the canvas makes the capture empty, and
-        // only once: the next menu paste tries a real read instead.
+        // A later text-only paste reports its representation once: the next
+        // menu paste tries a real read instead.
         lock(&state).on_paste_event(None, Some("words".into()));
-        assert_eq!(get_image(&state, &start), Ok(None));
+        assert_eq!(get_image(&state, &start), Err(NoImage::NonImage.message().to_owned()));
         assert_eq!(get_text(&state).expect("text reads"), Some("words".to_string()));
         assert_eq!(get_image(&state, &start), Err(NOT_READY_MESSAGE.to_string()));
         assert_eq!(reads.load(Ordering::Relaxed), 2, "menu paste starts a browser read");
@@ -1794,15 +1881,149 @@ mod tests {
         let image: ClipboardImage = (1, 1, vec![15, 15, 15, 255]);
         let generation = claim_gen(&state);
         assert!(lock(&state).awaiting_events.is_empty(), "a menu claim queues no keydown token");
-        let event_gen = lock(&state).on_paste_event(Some("image/png"), None).expect("the real Ctrl+V event is its own gesture");
-        assert_eq!(event_gen, generation, "the event joins the menu read as its own action");
         lock(&state).complete_image(generation, true, image.clone(), None);
+        let event_gen = lock(&state).on_paste_event(Some("image/png"), None).expect("the real Ctrl+V event is its own gesture");
+        assert_ne!(event_gen, generation, "the event is distinct from the already completed menu read");
         lock(&state).complete_image(event_gen, false, image.clone(), None);
         let mut events = Vec::new();
         drain_paste_events(&state, &mut events, false, Some(DocId(1)));
         assert_eq!(events.len(), 4, "menu action and keydown event each paste once");
         assert_eq!(get_image(&state, &|| {}), Ok(Some(image.clone())));
         assert_eq!(get_image(&state, &|| {}), Ok(Some(image)));
+    }
+
+    #[test]
+    fn keyboard_text_and_no_exposed_data_report_different_image_outcomes() {
+        let feedback = |text| {
+            let state = ClipboardState::new_shared();
+            lock(&state).on_paste_event(None, text);
+            get_image(&state, &|| panic!("captured gesture must not start another read")).expect_err("no image must carry the browser's actual observation")
+        };
+        let text = feedback(Some("private text".into()));
+        let unknown = feedback(None);
+        assert!(text.contains("non-image"), "{text}");
+        assert!(!text.contains("private text"), "feedback must not contain clipboard content");
+        assert!(unknown.contains("browser"), "{unknown}");
+        assert_ne!(text, unknown);
+    }
+
+    #[test]
+    fn browser_read_feedback_is_qualified_by_the_exposed_representations() {
+        for (types, expected) in [
+            (&[][..], NoImage::Unknown),
+            (&["text/plain"][..], NoImage::NonImage),
+            (&["text/html"][..], NoImage::NonImage),
+            (&["Files"][..], NoImage::Unknown),
+            (&["text/html", "image/x-example"][..], NoImage::Unsupported),
+            (&["text/plain", "image/png"][..], NoImage::Unknown),
+        ] {
+            let state = ClipboardState::new_shared();
+            let generation = claim_gen(&state);
+            let feedback = NoImage::from_types(types.iter().copied());
+            lock(&state).complete_read_without_image(generation, None, feedback);
+            assert_eq!(take_status(&state), Some((expected.message().to_owned(), false)), "types={types:?}");
+        }
+    }
+
+    #[test]
+    fn denial_restriction_and_unclassified_error_do_not_share_feedback() {
+        let denied = read_failure_message(Some("NotAllowedError"));
+        let restricted = read_failure_message(Some("SecurityError"));
+        let unknown = read_failure_message(Some("DataError"));
+        assert!(denied.contains("denied"));
+        assert!(restricted.contains("Ctrl+V") && !restricted.contains("denied"));
+        assert_eq!(unknown, NoImage::Unknown.message());
+        assert_ne!(denied, restricted);
+        assert_ne!(unknown, restricted);
+        assert_eq!(read_failure_message(None), unknown);
+    }
+
+    #[test]
+    fn focused_text_capture_does_not_answer_the_next_menu_image_paste() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        lock(&state).on_paste_event(None, Some("words".into()));
+        let paste = egui::Event::Paste("words".into());
+        let mut events = vec![paste.clone()];
+        pre_input(&state, false, false, true, doc, &mut events);
+        assert_eq!(events, [paste]);
+        assert_eq!(get_text(&state), Ok(Some("words".into())));
+        let message = get_image(&state, &|| {
+            claim_gen(&state);
+        })
+        .unwrap_err();
+        assert!(message.contains("Reading"), "{message}");
+    }
+
+    #[test]
+    fn pending_menu_read_offers_keyboard_fallback_immediately() {
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let message = get_image(&state, &|| {
+            claim_gen(&state);
+        })
+        .unwrap_err();
+        assert!(message.contains("Reading") && message.contains("Ctrl+V") && message.contains("Cmd+V"), "{message}");
+        assert!(!message.contains("denied"), "{message}");
+    }
+
+    #[test]
+    fn keyboard_fallback_retires_the_pending_menu_result() {
+        let doc = Some(DocId(1));
+        for key_first in [false, true] {
+            let state = ClipboardState::new_shared();
+            set_active_doc(&state, doc);
+            let menu = claim_gen(&state);
+            if key_first {
+                claim_keydown(&state);
+            }
+            let capture = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+            lock(&state).complete_image(capture, false, blue(), None);
+            let mut events = Vec::new();
+            drain_paste_events(&state, &mut events, false, doc);
+            assert_eq!(events.len(), 2, "only the keyboard image has been received");
+            assert_eq!(get_image(&state, &|| panic!("no second read")), Ok(Some(blue())));
+            let next = match lock(&state).claim_read() {
+                Claim::Started(next) => next,
+                _ => panic!("independent menu paste must not queue behind the abandoned read"),
+            };
+            lock(&state).complete_image(menu, true, red(), None);
+            events.clear();
+            drain_paste_events(&state, &mut events, false, doc);
+            assert!(events.is_empty(), "late menu success must not insert (key_first={key_first})");
+            assert_eq!(take_status(&state), None, "late completion must not replace newer feedback");
+            lock(&state).complete_image(next, true, red(), None);
+            drain_paste_events(&state, &mut events, false, doc);
+            assert_eq!(events.len(), 2, "a later menu paste works independently");
+            assert_eq!(get_image(&state, &|| panic!("no second read")), Ok(Some(red())));
+        }
+    }
+
+    #[test]
+    fn late_menu_rejection_does_not_replace_keyboard_decode_feedback() {
+        let state = ClipboardState::new_shared();
+        set_active_doc(&state, Some(DocId(1)));
+        let menu = claim_gen(&state);
+        let capture = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+        let error = decode_clipboard_image("image/png", b"corrupt").unwrap_err();
+        lock(&state).complete_failure(capture, false, error.clone());
+        lock(&state).complete_failure(menu, true, DENIED_MESSAGE.to_string());
+        assert_eq!(take_status(&state), Some((error, true)), "the latest gesture owns feedback");
+    }
+
+    #[test]
+    fn switching_away_and_back_invalidates_a_pending_menu_read() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        let menu = claim_gen(&state);
+        set_active_doc(&state, Some(DocId(2)));
+        set_active_doc(&state, doc);
+        lock(&state).complete_image(menu, true, red(), None);
+        let mut events = Vec::new();
+        drain_paste_events(&state, &mut events, false, doc);
+        assert!(events.is_empty(), "a departed menu context cannot paste later");
     }
 
     #[test]
@@ -1818,10 +2039,9 @@ mod tests {
         set_active_doc(&state, Some(DocId(1)));
         let claimed = claim_keydown(&state);
         assert_eq!(lock(&state).claim_read(), Claim::Queued(claimed));
-        lock(&state).complete_read_without_image(claimed, Some("words".into()), (EMPTY_MESSAGE.to_string(), false));
-        assert_eq!(take_status(&state), Some((EMPTY_MESSAGE.to_string(), false)));
+        lock(&state).complete_read_without_image(claimed, Some("words".into()), NoImage::NonImage);
+        assert_eq!(take_status(&state), Some((NoImage::NonImage.message().to_owned(), false)));
         assert_eq!(get_text(&state).expect("the read text is kept"), Some("words".to_string()));
-        assert_ne!(UNAVAILABLE_MESSAGE, EMPTY_MESSAGE, "unavailable is not reported as empty: {UNAVAILABLE_MESSAGE}");
     }
 
     #[test]
@@ -1836,8 +2056,8 @@ mod tests {
         let state = ClipboardState::new_shared();
         set_active_doc(&state, Some(DocId(1)));
         let generation = claim_gen(&state);
-        lock(&state).complete_read_without_image(generation, None, (EMPTY_MESSAGE.to_string(), false));
-        assert_eq!(take_status(&state), Some((EMPTY_MESSAGE.to_string(), false)), "the empty result itself is reported");
+        lock(&state).complete_read_without_image(generation, None, NoImage::Unknown);
+        assert_eq!(take_status(&state), Some((NoImage::Unknown.message().to_owned(), false)), "no exposed data is not proof of an empty clipboard");
 
         let reads = AtomicUsize::new(0);
         let start = || {
@@ -1903,7 +2123,7 @@ mod tests {
         let ctx = app.ctx().clone();
         photocraft_ui_egui::menus::invoke(&mut app, &ctx, "edit.paste", serde_json::json!({})).expect("internal paste runs");
         assert_eq!(layers(&app), before + 1, "the internal copy is not replaced by an empty system clipboard");
-        assert_ne!(app.ui.status, EMPTY_MESSAGE, "status: {}", app.ui.status);
+        assert_ne!(app.ui.status, NoImage::NonImage.message(), "status: {}", app.ui.status);
     }
 
     #[test]
