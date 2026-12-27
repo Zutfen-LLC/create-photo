@@ -699,6 +699,7 @@ fn services(
                 crate::web_clipboard::get_image(&state, &move || crate::web_clipboard::spawn_read(read_state.clone(), read_ctx.clone()))
             }))
         },
+        clipboard_image_read_deferred: true,
         clipboard_get_text: {
             let state = clipboard.clone();
             Some(Box::new(move || crate::web_clipboard::get_text(&state)))

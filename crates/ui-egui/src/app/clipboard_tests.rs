@@ -763,6 +763,39 @@ fn nothing_reads_the_older_clip_while_a_copy_job_runs() {
 }
 
 #[test]
+fn new_dialog_does_not_start_a_deferred_paste_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let mut app = PhotocraftApp::new(
+        Session::new(),
+        Services {
+            clipboard_image_read_deferred: true,
+            clipboard_get_image: Some(Box::new(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                Err("Browser clipboard read refused".into())
+            })),
+            ..Default::default()
+        },
+    );
+    app.ui.status = "Unrelated information".into();
+    assert_eq!(app.new_document_clipboard(), None);
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "a synchronous preset cannot use an asynchronous paste read");
+    assert_eq!(app.ui.status, "Unrelated information");
+
+    let err = app.run("file.newFromClipboard", serde_json::json!({})).unwrap_err();
+    assert!(err.to_string().contains("Browser clipboard read refused"));
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "a deliberate docless clipboard command must still read");
+    assert!(app.ui.status.contains("Browser clipboard read refused"));
+
+    app.session.execute("file.new", serde_json::json!({"width": 8, "height": 4})).unwrap();
+    app.run("select.all", serde_json::json!({})).unwrap();
+    app.run("edit.copy", serde_json::json!({})).unwrap();
+    assert_eq!(app.new_document_clipboard(), Some(craft::behavior::PixelSize::new(8, 4)), "an in-app copy still supplies a preset");
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "even with an active document, the preset must not start a paste");
+}
+
+#[test]
 fn paste_during_a_background_export_takes_a_newer_external_image_and_keeps_it() {
     let os: OsClip = Arc::default();
     let (a, b) = (os.clone(), os.clone());
