@@ -45,6 +45,7 @@ impl NoImage {
     #[cfg(any(target_arch = "wasm32", test))]
     fn from_types<'a>(types: impl IntoIterator<Item = &'a str>) -> Self {
         let mut feedback = Self::Unknown;
+        let mut opaque_file = false;
         for ty in types {
             if mime_extension(ty).is_some() {
                 // A supported representation was listed but no readable
@@ -53,11 +54,13 @@ impl NoImage {
             }
             if is_image_type(ty) {
                 feedback = Self::Unsupported;
-            } else if !ty.is_empty() && ty != "Files" && feedback == Self::Unknown {
+            } else if ty == "Files" {
+                opaque_file = true;
+            } else if !ty.is_empty() && feedback == Self::Unknown {
                 feedback = Self::NonImage;
             }
         }
-        feedback
+        if opaque_file && feedback != Self::Unsupported { Self::Unknown } else { feedback }
     }
 }
 
@@ -97,6 +100,7 @@ enum CompletionNeed {
 struct PendingAction {
     generation: u64,
     doc: Option<DocId>,
+    menu: bool,
     need: CompletionNeed,
     satisfied: bool,
 }
@@ -106,6 +110,7 @@ struct PendingAction {
 /// payload through a shared cache.
 struct PendingTap {
     doc: Option<DocId>,
+    menu: bool,
     image: ClipboardImage,
 }
 
@@ -117,7 +122,11 @@ pub(crate) struct ClipboardState {
     /// The text of the last capture, for a type-edit paste no window reply answers.
     text: Option<String>,
     /// One-shot feedback from a DOM capture, not an OS clipboard snapshot.
-    capture_feedback: Option<NoImage>,
+    capture_feedback: Option<String>,
+    /// A terminal DOM decode failure may owe a reply to an already-fired key.
+    capture_error: Option<String>,
+    /// The raw-input hook withheld the fallback key to wait for its DOM data.
+    fallback_waiting: bool,
     /// The generation whose asynchronous `clipboard.read()` is under way.
     /// Read and decode flights are tracked separately: a generation has
     /// both completions racing, and neither may clear the other's slot.
@@ -207,6 +216,8 @@ impl ClipboardState {
         self.capture_unclaimed = false;
         self.generation_pasted = false;
         self.capture_feedback = None;
+        self.capture_error = None;
+        self.fallback_waiting = false;
         self.status = None;
         // Keydown gestures of the superseded generation will never match a
         // future event: their events arrive stale by generation instead.
@@ -282,7 +293,7 @@ impl ClipboardState {
                     self.retire_menu_read();
                     let generation = self.generation;
                     self.capture_unclaimed = !key_already_claimed;
-                    self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
+                    self.actions.push_back(PendingAction { generation, doc: self.active_doc, menu: false, need: CompletionNeed::Event, satisfied: false });
                     self.decode_in_flight = Some(generation);
                     self.suppress_paste = true;
                     return Some(generation);
@@ -310,7 +321,7 @@ impl ClipboardState {
                     // File > New, not a paste action: the event below
                     // supersedes the probe instead of joining it.)
                     let generation = self.generation;
-                    self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
+                    self.actions.push_back(PendingAction { generation, doc: self.active_doc, menu: false, need: CompletionNeed::Event, satisfied: false });
                     self.decode_in_flight = Some(generation);
                     self.suppress_paste = true;
                     return Some(generation);
@@ -320,7 +331,7 @@ impl ClipboardState {
                 // its own gesture and generation.
                 let generation = self.begin_generation();
                 self.capture_unclaimed = true;
-                self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Event, satisfied: false });
+                self.actions.push_back(PendingAction { generation, doc: self.active_doc, menu: false, need: CompletionNeed::Event, satisfied: false });
                 self.decode_in_flight = Some(generation);
                 self.suppress_paste = true;
                 Some(generation)
@@ -331,12 +342,18 @@ impl ClipboardState {
                 // from blocking later reads, and dropping owed taps keeps
                 // the superseded image from pasting over the text. The
                 // stale completion arrives by generation and is ignored.
+                let fallback_waiting = self.fallback_waiting;
                 self.begin_generation();
                 self.read_in_flight = None;
                 self.decode_in_flight = None;
-                self.pending_taps.clear();
-                self.serve_queue.clear();
-                self.capture_feedback = Some(feedback);
+                // A completed, separate menu action is still owed.
+                self.pending_taps.retain(|tap| tap.menu);
+                self.serve_queue.retain(|tap| tap.menu);
+                if fallback_waiting {
+                    self.status = Some((feedback.message().to_owned(), false));
+                } else {
+                    self.capture_feedback = Some(feedback.message().to_owned());
+                }
                 None
             }
         }
@@ -379,7 +396,7 @@ impl ClipboardState {
                     continue;
                 }
                 action.satisfied = true;
-                self.pending_taps.push_back(PendingTap { doc: action.doc, image: image.clone() });
+                self.pending_taps.push_back(PendingTap { doc: action.doc, menu: action.menu, image: image.clone() });
                 satisfied_any = true;
             }
         } else {
@@ -389,7 +406,7 @@ impl ClipboardState {
                     continue;
                 }
                 action.satisfied = true;
-                self.pending_taps.push_back(PendingTap { doc: action.doc, image: image.clone() });
+                self.pending_taps.push_back(PendingTap { doc: action.doc, menu: action.menu, image: image.clone() });
                 satisfied_any = true;
                 satisfied_one = true;
                 break;
@@ -400,7 +417,7 @@ impl ClipboardState {
                         continue;
                     }
                     action.satisfied = true;
-                    self.pending_taps.push_back(PendingTap { doc: action.doc, image: image.clone() });
+                    self.pending_taps.push_back(PendingTap { doc: action.doc, menu: action.menu, image: image.clone() });
                     satisfied_any = true;
                 }
             }
@@ -426,6 +443,13 @@ impl ClipboardState {
         if from_keydown {
             self.keydowns_pending -= 1;
         }
+        if from_keydown && self.menu_read_pending() {
+            self.retire_menu_read();
+            let generation = self.generation;
+            self.actions.push_back(PendingAction { generation, doc: self.active_doc, menu: false, need: CompletionNeed::Event, satisfied: false });
+            self.awaiting_events.push_back(generation);
+            return Claim::Queued(generation);
+        }
         let probe = self.probe_flight();
         if self.any_in_flight() && !probe {
             let generation = self.generation;
@@ -440,7 +464,7 @@ impl ClipboardState {
             } else {
                 CompletionNeed::Either
             };
-            self.actions.push_back(PendingAction { generation, doc: self.active_doc, need, satisfied: false });
+            self.actions.push_back(PendingAction { generation, doc: self.active_doc, menu: !from_keydown, need, satisfied: false });
             if from_keydown {
                 self.awaiting_events.push_back(generation);
             }
@@ -450,7 +474,7 @@ impl ClipboardState {
             return Claim::Blocked;
         }
         let generation = self.begin_generation();
-        self.actions.push_back(PendingAction { generation, doc: self.active_doc, need: CompletionNeed::Either, satisfied: false });
+        self.actions.push_back(PendingAction { generation, doc: self.active_doc, menu: !from_keydown, need: CompletionNeed::Either, satisfied: false });
         self.read_in_flight = Some(generation);
         self.read_started_from_menu = !from_keydown;
         if from_keydown {
@@ -502,6 +526,9 @@ impl ClipboardState {
         if generation != self.generation || self.generation_pasted {
             return;
         }
+        if !from_read && self.capture_unclaimed {
+            self.capture_error = Some(message.clone());
+        }
         self.status = Some((message, true));
     }
 }
@@ -516,7 +543,7 @@ enum Get {
     /// Serve this image.
     Image(ClipboardImage),
     /// Browser feedback from this paste event, not the entire clipboard.
-    NoImage(NoImage),
+    NoImage(String),
     /// A browser read must start (paste with nothing captured yet).
     Read,
     /// A read is already under way for this paste action.
@@ -558,7 +585,7 @@ pub(crate) fn get_image(state: &SharedClipboard, start_read: &(dyn Fn() + Send +
     let decision = decide(&mut lock(state));
     match decision {
         Get::Image(image) => Ok(Some(image)),
-        Get::NoImage(feedback) => Err(feedback.message().to_owned()),
+        Get::NoImage(feedback) => Err(feedback),
         Get::Read => {
             start_read();
             Err(if lock(state).any_in_flight() { READING_MESSAGE } else { NOT_READY_MESSAGE }.to_owned())
@@ -585,6 +612,7 @@ pub(crate) fn get_text(state: &SharedClipboard) -> Result<Option<String>, String
 /// Count Ctrl+V/Cmd+V presses in this frame's raw input, so the next
 /// claim is attributed to the keydown (whose DOM paste event must still be
 /// matched) rather than to a menu paste.
+#[cfg(test)]
 pub(crate) fn note_keydowns(state: &SharedClipboard, count: u64) {
     if count > 0 {
         lock(state).keydowns_pending += count;
@@ -624,6 +652,15 @@ fn drain_frame(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: b
     let (suppress, injected) = {
         let mut state = lock(state);
         let mut taps = 0;
+        let suppress = state.suppress_paste;
+        if let Some(error) = state.capture_error.take() {
+            state.capture_unclaimed = false;
+            if !typing && pending {
+                // The command already fired. Serve its terminal failure
+                // once instead of allowing it to start another browser read.
+                state.capture_feedback = Some(error);
+            }
+        }
         if typing {
             // Focus is in a text field: image taps never inject there.
             state.pending_taps.clear();
@@ -647,8 +684,16 @@ fn drain_frame(state: &SharedClipboard, events: &mut Vec<egui::Event>, typing: b
         }
         // Keep suppression through empty frames while decoding, but no
         // longer than the physical press (release_owed handles its mate).
-        let suppress = state.suppress_paste;
         let pressed = events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command));
+        if !typing && suppress && taps == 0 && pressed {
+            // No command can claim these presses. Retire their attribution
+            // even if the DOM decode will fail without ever producing a tap.
+            let withheld = events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command))
+                .count() as u64;
+            state.keydowns_pending = state.keydowns_pending.saturating_sub(withheld);
+        }
         if typing || pressed || taps > 0 || !state.capture_unclaimed || state.decode_in_flight.is_none() {
             state.suppress_paste = false;
         }
@@ -736,8 +781,20 @@ pub(crate) fn pre_input(state: &SharedClipboard, pending: bool, owned: bool, typ
         events.iter().filter(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. } if modifiers.command)).count()
             as u64
     };
-    let pending_keyboard = pending && lock(state).keydowns_pending > 0;
-    note_keydowns(state, keydowns);
+    let pending_keyboard = {
+        let mut state = lock(state);
+        let pending_keyboard = pending && state.keydowns_pending > 0;
+        state.keydowns_pending += keydowns;
+        if keydowns > 0 && state.menu_read_pending() {
+            // The physical fallback key can reach this hook before the DOM
+            // capture. Retire the read now, and keep the key from running
+            // against the internal clipboard before the browser replies.
+            state.retire_menu_read();
+            state.fallback_waiting = true;
+            state.suppress_paste = true;
+        }
+        pending_keyboard
+    };
     drain_frame(state, events, typing, current_doc, pending_keyboard);
 }
 
@@ -1914,6 +1971,7 @@ mod tests {
             (&["text/plain"][..], NoImage::NonImage),
             (&["text/html"][..], NoImage::NonImage),
             (&["Files"][..], NoImage::Unknown),
+            (&["text/plain", "Files"][..], NoImage::Unknown),
             (&["text/html", "image/x-example"][..], NoImage::Unsupported),
             (&["text/plain", "image/png"][..], NoImage::Unknown),
         ] {
@@ -2024,6 +2082,71 @@ mod tests {
         let mut events = Vec::new();
         drain_paste_events(&state, &mut events, false, doc);
         assert!(events.is_empty(), "a departed menu context cannot paste later");
+    }
+
+    #[test]
+    fn keyboard_press_before_dom_capture_retires_menu_and_withholds_the_command() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        let menu = claim_gen(&state);
+        let mut keys = vec![command_v(true)];
+        pre_input(&state, false, false, false, doc, &mut keys);
+        assert!(keys.is_empty(), "the fallback must not run against the internal clipboard before its DOM event");
+        lock(&state).complete_image(menu, true, red(), None);
+        let capture = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+        lock(&state).complete_image(capture, false, blue(), None);
+        let mut keys = vec![command_v(false)];
+        pre_input(&state, false, false, false, doc, &mut keys);
+        assert_eq!(keys, [command_v(true), command_v(false)], "only the decoded image's tap survives");
+        assert_eq!(get_image(&state, &|| panic!("capture owns the paste")), Ok(Some(blue())));
+        assert_eq!(lock(&state).keydowns_pending, 0);
+    }
+
+    #[test]
+    fn corrupt_capture_is_not_retried_by_an_already_fired_shortcut() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        let mut keys = vec![command_v(true), command_v(false)];
+        pre_input(&state, false, false, false, doc, &mut keys);
+        let capture = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+        let error = decode_clipboard_image("image/png", b"corrupt").unwrap_err();
+        lock(&state).complete_failure(capture, false, error.clone());
+        let mut events = Vec::new();
+        pre_input(&state, true, false, false, doc, &mut events);
+        assert!(events.is_empty());
+        take_status(&state); // The shell drains it before dispatching the command.
+        assert_eq!(get_image(&state, &|| panic!("a failed capture must not restart a read")), Err(error));
+        assert_eq!(lock(&state).keydowns_pending, 0);
+    }
+
+    #[test]
+    fn failed_decode_after_withheld_press_cannot_claim_the_next_menu_action() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        let capture = lock(&state).on_paste_event(Some("image/png"), None).unwrap();
+        let mut keys = vec![command_v(true)];
+        pre_input(&state, false, false, false, doc, &mut keys);
+        assert!(keys.is_empty());
+        lock(&state).complete_failure(capture, false, "decode failed".into());
+        pre_input(&state, false, false, false, doc, &mut Vec::new());
+        claim_gen(&state);
+        assert!(lock(&state).awaiting_events.is_empty(), "a withheld key cannot make a later menu read expect a DOM event");
+    }
+
+    #[test]
+    fn non_image_capture_does_not_drop_an_undrained_successful_menu_paste() {
+        let state = ClipboardState::new_shared();
+        let doc = Some(DocId(1));
+        set_active_doc(&state, doc);
+        let menu = claim_gen(&state);
+        lock(&state).complete_image(menu, true, red(), None);
+        lock(&state).on_paste_event(None, Some("words".into()));
+        let mut events = Vec::new();
+        pre_input(&state, false, false, false, doc, &mut events);
+        assert_eq!(events, [command_v(true), command_v(false)], "completed menu action is still owed");
+        assert_eq!(get_image(&state, &|| panic!("completed menu action serves its buffer")), Ok(Some(red())));
     }
 
     #[test]
