@@ -652,6 +652,8 @@ pub struct Services {
     /// OS clipboard images: copies go out, screenshots and images from other apps come in.
     pub clipboard_set_image: Option<ClipboardSetFn>,
     pub clipboard_get_image: Option<ClipboardGetFn>,
+    /// An external clipboard image is delivered asynchronously by a later paste action.
+    pub clipboard_image_read_deferred: bool,
     /// SVG text copied by another app: imported only by an explicit pixels/path/shape paste,
     /// and read after an ordinary paste too, only to remember which SVG came with that image.
     pub clipboard_get_svg: Option<ClipboardGetSvgFn>,

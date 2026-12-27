@@ -1150,6 +1150,7 @@ pub fn native(
                 image
             })
         }),
+        clipboard_image_read_deferred: false,
         clipboard_get_svg: Some({
             let clip = clip.clone();
             guarded_clipboard_svg(move || {

@@ -962,9 +962,18 @@ impl PhotocraftApp {
     }
 
     /// The size of the image on the clipboard, which File › New offers as its Clipboard preset.
-    /// Opening the dialog is an explicit request, so the OS clipboard is read here, as for a paste.
+    /// The dialog takes its preset size synchronously at open. A deferred clipboard read can't
+    /// supply that size, and opening File > New is not a request to run a paste when it resolves.
     pub(crate) fn new_document_clipboard(&mut self) -> Option<PixelSize> {
-        self.import_os_clipboard().ok()?;
+        if self.services.clipboard_image_read_deferred {
+            // Only an in-app copy can provide an immediate size. An old external import
+            // says nothing about what the browser would expose now.
+            if self.clip_external || self.session.clipboard_busy().is_some() {
+                return None;
+            }
+        } else {
+            self.import_os_clipboard().ok()?;
+        }
         self.session.clipboard.as_ref().filter(|c| !c.bounds.is_empty()).map(|c| PixelSize::new(c.bounds.width(), c.bounds.height()))
     }
 }
